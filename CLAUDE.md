@@ -4,7 +4,7 @@ scree is an embedded, log-structured document database with a Rust core and a Ty
 
 ## Status
 
-The storage engine is in `crates/engine`. Nothing on top of it exists yet. It replaces jsondb-high ([sethunthunder111/jsondb-high](https://github.com/sethunthunder111/jsondb-high)). Read that repo's `LIMITATIONS.md` first, because every design choice here answers a problem it lists. The table in this README maps each problem to its fix.
+The storage engine is in `crates/engine`. `crates/node` and `packages/scree` are a thin layer for JavaScript: strings in and out, and a cache. The typed collections don't exist yet. It replaces jsondb-high ([sethunthunder111/jsondb-high](https://github.com/sethunthunder111/jsondb-high)). Read that repo's `LIMITATIONS.md` first, because every design choice here answers a problem it lists. The table in this README maps each problem to its fix.
 
 ## Stack (don't change without asking)
 

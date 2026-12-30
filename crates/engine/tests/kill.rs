@@ -31,11 +31,11 @@ fn value(t: u64, n: u64, part: &str) -> Vec<u8> {
 /// Save `n` of thread `t`: two new keys, one overwritten, one from earlier deleted.
 fn save(t: u64, n: u64) -> WriteBatch {
     let mut b = WriteBatch::new();
-    b.put(format!("{t}/{n}/a").into_bytes(), value(t, n, "a"));
-    b.put(format!("{t}/{n}/b").into_bytes(), value(t, n, "b"));
-    b.put(format!("{t}/last").into_bytes(), n.to_string().into_bytes());
+    b.put(format!("{t}/{n}/a"), value(t, n, "a"));
+    b.put(format!("{t}/{n}/b"), value(t, n, "b"));
+    b.put(format!("{t}/last"), n.to_string());
     if n > KEEP {
-        b.delete(format!("{t}/{}/b", n - KEEP).into_bytes());
+        b.delete(format!("{t}/{}/b", n - KEEP));
     }
     b
 }

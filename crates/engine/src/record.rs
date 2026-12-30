@@ -4,7 +4,7 @@
 //!
 //! | bytes | field      | meaning                                             |
 //! |-------|------------|-----------------------------------------------------|
-//! | 0..4  | crc32      | of every byte after this field                      |
+//! | 0..4  | crc32c     | of every byte after this field                      |
 //! | 4..8  | value len  |                                                     |
 //! | 8..16 | lsn        | number of the batch, one higher for each batch      |
 //! | 16..20| unsynced   | batches before this one not yet known to be on disk |
@@ -50,20 +50,48 @@ impl Record<'_> {
     }
 }
 
-pub fn encode(out: &mut Vec<u8>, r: &Record) {
-    debug_assert!(r.key.len() <= MAX_KEY && r.value.len() <= MAX_VALUE);
-    let start = out.len();
-    out.extend_from_slice(&[0; 4]);
-    out.extend_from_slice(&(r.value.len() as u32).to_le_bytes());
-    out.extend_from_slice(&r.lsn.to_le_bytes());
-    out.extend_from_slice(&r.unsynced.to_le_bytes());
-    out.extend_from_slice(&(r.key.len() as u16).to_le_bytes());
-    out.push(if r.delete { DELETE } else { PUT });
-    out.push(if r.last { LAST } else { 0 });
-    out.extend_from_slice(r.key);
-    out.extend_from_slice(r.value);
-    let crc = crc32(&out[start + 4..]);
-    out[start..start + 4].copy_from_slice(&crc.to_le_bytes());
+/// Appends a record that is the last of its batch, with the number and the
+/// checksum left for [`finish`]. `None` deletes the key.
+pub fn draft(out: &mut Vec<u8>, key: &[u8], value: Option<&[u8]>) {
+    debug_assert!(key.len() <= MAX_KEY);
+    let mut h = [0; HEADER];
+    h[4..8].copy_from_slice(&(value.map_or(0, <[u8]>::len) as u32).to_le_bytes());
+    h[20..22].copy_from_slice(&(key.len() as u16).to_le_bytes());
+    h[22] = if value.is_some() { PUT } else { DELETE };
+    h[23] = LAST;
+    out.extend_from_slice(&h);
+    out.extend_from_slice(key);
+    out.extend_from_slice(value.unwrap_or_default());
+}
+
+pub fn set_last(record: &mut [u8], last: bool) {
+    record[23] = if last { LAST } else { 0 };
+}
+
+/// The length of the record at the start of `buf`, and whether it ends its batch.
+/// Only for records this process made: nothing is checked.
+pub fn shape(buf: &[u8]) -> (usize, bool) {
+    let value = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+    let key = u16::from_le_bytes([buf[20], buf[21]]) as usize;
+    (HEADER + key + value, buf[23] & LAST != 0)
+}
+
+/// Numbers and checksums a drafted record.
+pub fn finish(record: &mut [u8], lsn: u64, unsynced: u32) {
+    record[8..16].copy_from_slice(&lsn.to_le_bytes());
+    record[16..20].copy_from_slice(&unsynced.to_le_bytes());
+    let crc = crc32(&record[4..]);
+    record[..4].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// A record this process just made, without checking it again.
+pub fn trusted(record: &[u8]) -> (&[u8], Option<u32>) {
+    let key = u16::from_le_bytes([record[20], record[21]]) as usize;
+    let value = (record.len() - HEADER - key) as u32;
+    (
+        &record[HEADER..HEADER + key],
+        (record[22] == PUT).then_some(value),
+    )
 }
 
 /// The record at the start of `buf`, or `None` if there isn't a whole, undamaged one.
@@ -101,7 +129,7 @@ pub fn decode(buf: &[u8]) -> Option<Record<'_>> {
 
 /// The first bytes of a segment file.
 ///
-/// `SCREELOG` | version u32 | segment id u32 | first lsn u64 | reserved u32 | crc32 u32
+/// `SCREELOG` | version u32 | segment id u32 | first lsn u64 | reserved u32 | crc32c u32
 pub fn encode_segment_header(id: u32, first_lsn: u64) -> [u8; SEGMENT_HEADER] {
     let mut h = [0u8; SEGMENT_HEADER];
     h[..8].copy_from_slice(MAGIC);

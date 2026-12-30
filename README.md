@@ -4,7 +4,7 @@ scree is an embedded document database for Node and Bun with a Rust core. You ge
 
 ## Status
 
-The storage engine works (`crates/engine`): saving, reading and recovery. There is no compaction, index, query or JavaScript API yet, so it isn't ready to use. For now it reads the whole log when it opens. This is a fresh start based on **jsondb-high** ([sethunthunder111/jsondb-high](https://github.com/sethunthunder111/jsondb-high)). It was fast (about 90k ops/sec in memory) and had a good API, and its own `LIMITATIONS.md` named the problems scree is designed to fix.
+The storage engine works (`crates/engine`): saving, reading and recovery, with a thin JavaScript layer on it (`packages/scree`). There is no compaction, secondary index, query or typed API yet, so it isn't ready to use. For now it reads the whole log when it opens. This is a fresh start based on **jsondb-high** ([sethunthunder111/jsondb-high](https://github.com/sethunthunder111/jsondb-high)). It was fast (about 90k ops/sec in memory) and had a good API, and its own `LIMITATIONS.md` named the problems scree is designed to fix.
 
 ## Problems scree fixes
 
@@ -52,6 +52,8 @@ await db.users.find({ age: { $gte: 18 } }).sort("name").limit(20);
 
 ```sh
 cargo test --release
+bun install && bun run build && bun test packages
+bun run bench                                       # against bun:sqlite and lmdb-js
 SCREE_KILLS=1000 cargo test --release --test kill   # a longer crash test
 ```
 

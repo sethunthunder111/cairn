@@ -1,0 +1,9 @@
+{
+  "name": "scree-workspace",
+  "private": true,
+  "workspaces": ["packages/*", "bench"],
+  "scripts": {
+    "build": "bun bench/build.ts",
+    "bench": "bun bench/build.ts && bun bench/run.ts"
+  }
+}

@@ -26,6 +26,7 @@ use std::{
     path::Path,
     sync::{
         Arc, PoisonError, RwLock,
+        atomic::AtomicBool,
         mpsc::{Sender, channel},
     },
     thread::{self, JoinHandle},
@@ -37,7 +38,7 @@ pub use error::{Error, Result};
 pub use recovery::Report;
 
 use index::{Index, Location};
-use record::{HEADER, SEGMENT_HEADER};
+use record::HEADER;
 use writer::{Message, Writer};
 
 /// When a save counts as done.
@@ -67,7 +68,7 @@ pub enum Recovery {
 pub struct Options {
     pub durability: Durability,
     pub recovery: Recovery,
-    /// A new segment file starts once the current one reaches this size.
+    /// How large a segment file gets. The first three are smaller: 1, 4 and 16 MiB.
     pub segment_bytes: u64,
 }
 
@@ -111,9 +112,9 @@ impl Engine {
     /// Opens the folder, creating it if needed. Reads the whole log once.
     pub fn open(dir: impl AsRef<Path>, options: Options) -> Result<Self> {
         let dir = dir.as_ref();
-        if !(SEGMENT_HEADER as u64..=2 << 30).contains(&options.segment_bytes) {
+        if !(256..=2 << 30).contains(&options.segment_bytes) {
             return Err(Error::Invalid(
-                "segment_bytes must be between 32 bytes and 2 GiB",
+                "segment_bytes must be between 256 bytes and 2 GiB",
             ));
         }
         let durability = match options.durability {
@@ -134,7 +135,10 @@ impl Engine {
 
         let mut found = recovery::recover(dir, options.recovery)?;
         if found.files.is_empty() {
-            found.files.push(segment::create(dir, 1, 1)?);
+            let bytes = segment::target(1, options.segment_bytes);
+            let zeros = segment::prepare(dir, 1, bytes, &AtomicBool::new(false))?;
+            found.files.push(segment::start(dir, 1, 1, zeros)?);
+            found.file_len = bytes;
         }
         let files: Vec<Arc<File>> = found.files.into_iter().map(Arc::new).collect();
         let (file, segment) = (files[files.len() - 1].clone(), files.len() as u32);
@@ -154,6 +158,7 @@ impl Engine {
             lsn: found.lsn,
             synced: found.lsn,
             stopped: None,
+            next: None,
         };
         let (tx, rx) = channel();
         let writer = thread::Builder::new()
@@ -173,19 +178,20 @@ impl Engine {
         &self.report
     }
 
-    pub fn put(&self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Result<u64> {
+    pub fn put(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<u64> {
         let mut b = WriteBatch::new();
         b.put(key, value);
         self.write(b)
     }
 
-    pub fn delete(&self, key: impl Into<Vec<u8>>) -> Result<u64> {
+    pub fn delete(&self, key: impl AsRef<[u8]>) -> Result<u64> {
         let mut b = WriteBatch::new();
         b.delete(key);
         self.write(b)
     }
 
-    /// Saves the batch, waits until it is done, and returns its number in the log.
+    /// Saves the batch, waits until it is done, and returns the number of its last
+    /// save in the log. If it fails, none of its saves was confirmed.
     pub fn write(&self, batch: WriteBatch) -> Result<u64> {
         self.wait(|done| self.write_with(batch, done))
     }
@@ -222,11 +228,20 @@ impl Engine {
     }
 
     pub fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>> {
+        self.get_with(key, <[u8]>::to_vec)
+    }
+
+    /// Hands the value to `f` without copying it for you to keep.
+    pub fn get_with<R>(
+        &self,
+        key: impl AsRef<[u8]>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>> {
         let key = key.as_ref();
         self.shared
             .index
             .get(key)
-            .map(|at| self.read(key, at))
+            .map(|at| self.read(key, at, f))
             .transpose()
     }
 
@@ -235,7 +250,7 @@ impl Engine {
         let found = self.shared.index.get_many(keys);
         keys.iter()
             .zip(found)
-            .map(|(k, at)| at.map(|at| self.read(k, at)).transpose())
+            .map(|(k, at)| at.map(|at| self.read(k, at, <[u8]>::to_vec)).transpose())
             .collect()
     }
 
@@ -252,22 +267,26 @@ impl Engine {
         self.len() == 0
     }
 
-    fn read(&self, key: &[u8], at: Location) -> Result<Vec<u8>> {
-        let start = HEADER + key.len();
-        let mut buf = vec![0; start + at.value_len as usize];
-        segment::read_at(&self.shared.file(at.segment), &mut buf, at.offset as u64)?;
-        match record::decode(&buf) {
-            Some(r) if r.key == key && !r.delete => {}
-            _ => {
-                return Err(Error::Corrupt {
-                    file: format!("{:010}.log", at.segment).into(),
-                    offset: at.offset as u64,
-                    reason: "the record changed after it was saved",
-                });
+    fn read<R>(&self, key: &[u8], at: Location, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        let len = HEADER + key.len() + at.value_len as usize;
+        let mut small = [0; 1024];
+        let mut large = vec![];
+        let buf = match small.get_mut(..len) {
+            Some(b) => b,
+            None => {
+                large.resize(len, 0);
+                &mut large[..]
             }
+        };
+        segment::read_at(&self.shared.file(at.segment), buf, at.offset as u64)?;
+        match record::decode(buf) {
+            Some(r) if r.key == key && !r.delete => Ok(f(r.value)),
+            _ => Err(Error::Corrupt {
+                file: format!("{:010}.log", at.segment).into(),
+                offset: at.offset as u64,
+                reason: "the record changed after it was saved",
+            }),
         }
-        buf.drain(..start);
-        Ok(buf)
     }
 }
 

@@ -71,10 +71,11 @@ pub fn recover(dir: &Path, mode: Recovery) -> Result<Recovered> {
         let file = segment::open(&path)?;
         let good = replay(&buf, id, &mut out);
         let mut file_len = buf.len();
-        // Only the last segment can end in zeros: they are cut before the next starts.
+        // Files are made full of zeros and then written over. If zeros replaced a
+        // confirmed save, the next segment's first number won't follow.
         let zeros = buf[good..].iter().rev().take_while(|&&b| b == 0).count();
         let tail = &buf[good..buf.len() - zeros];
-        if !tail.is_empty() || (zeros > 0 && n + 1 < ids.len()) {
+        if !tail.is_empty() {
             if n + 1 < ids.len() {
                 return Err(corrupt(good, "damage inside a finished segment"));
             }
@@ -120,7 +121,7 @@ fn replay(buf: &[u8], segment: u32, out: &mut Recovered) -> usize {
             break;
         }
         batch.push((
-            r.key.into(),
+            r.key,
             (!r.delete).then_some(Location {
                 segment,
                 offset: at as u32,
@@ -130,7 +131,7 @@ fn replay(buf: &[u8], segment: u32, out: &mut Recovered) -> usize {
         at += r.len();
         if r.last {
             out.lsn = r.lsn;
-            batch.drain(..).for_each(|c| out.index.load(c));
+            batch.drain(..).for_each(|c| out.index.load(&c));
             good = at;
         }
     }

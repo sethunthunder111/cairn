@@ -6,16 +6,18 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        mpsc::{Receiver, RecvTimeoutError},
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel},
     },
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 
 use crate::{
     Durability, Error, Result, Shared,
     batch::WriteBatch,
     index::{Change, Location},
-    record::{self, Record, SEGMENT_HEADER},
+    record::{self, SEGMENT_HEADER},
     segment,
 };
 
@@ -30,12 +32,16 @@ pub enum Message {
 /// the first of them wait for all the others.
 const GROUP_BYTES: usize = 8 << 20;
 
-/// Flushing is about twice as fast when a save overwrites bytes the file already
-/// has, because the disk's records about the file don't change. So small saves
-/// write zeros ahead of themselves, this many bytes at a time.
+/// Most segments are full of zeros before they are used (see `segment::prepare`).
+/// One that was reopened isn't, so small saves write zeros ahead of themselves.
 const AHEAD: u64 = 1 << 20;
-/// Larger groups don't gain from it: the flush is a small part of their time.
+/// Larger groups don't gain from that: writing the zeros costs more than it saves.
 const SMALL: usize = 64 << 10;
+
+/// Someone who saves one thing after another is back within this time. Waiting
+/// for them awake saves putting this thread to sleep and waking it, which costs
+/// about as much as a quarter of a disk flush.
+const AWAKE: Duration = Duration::from_micros(60);
 
 pub struct Writer {
     pub dir: PathBuf,
@@ -50,22 +56,39 @@ pub struct Writer {
     pub lsn: u64,
     pub synced: u64,
     pub stopped: Option<Error>,
+    pub next: Option<Preparing>,
 }
 
-struct Encoded {
-    lsn: u64,
-    changes: Vec<Change>,
-    done: Done,
+/// The next segment, being filled with zeros on another thread.
+pub struct Preparing {
+    stop: Arc<AtomicBool>,
+    file: Receiver<io::Result<File>>,
+}
+
+impl Preparing {
+    fn new(dir: PathBuf, id: u32, bytes: u64) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, file) = channel();
+        let stopped = stop.clone();
+        // If the thread can't start, `tx` is dropped and `roll` makes the file itself.
+        thread::Builder::new()
+            .name("scree-prepare".into())
+            .spawn(move || tx.send(segment::prepare(&dir, id, bytes, &stopped)).ok())
+            .ok();
+        Self { stop, file }
+    }
 }
 
 impl Writer {
     pub fn run(mut self, rx: Receiver<Message>) {
+        let stay_awake = thread::available_parallelism().is_ok_and(|n| n.get() > 1);
         let mut held: Option<Message> = None;
         let mut due: Option<Instant> = None;
+        let mut awake_until = None;
         loop {
             let first = match held.take() {
                 Some(m) => m,
-                None => match self.next(&rx, due) {
+                None => match next(&rx, due, awake_until.take()) {
                     Ok(m) => m,
                     Err(RecvTimeoutError::Timeout) => {
                         self.sync().ok(); // A failure is kept in `stopped`.
@@ -84,12 +107,12 @@ impl Writer {
                     continue;
                 }
             };
-            let mut size = batch.size();
+            let mut size = batch.buf.len();
             let mut group = vec![(batch, done)];
             while self.durability != Durability::Strict && size < GROUP_BYTES {
                 match rx.try_recv() {
                     Ok(Message::Write(b, d)) => {
-                        size += b.size();
+                        size += b.buf.len();
                         group.push((b, d));
                     }
                     Ok(other) => {
@@ -100,6 +123,9 @@ impl Writer {
                 }
             }
             self.save(group);
+            if stay_awake {
+                awake_until = Some(Instant::now() + AWAKE);
+            }
             if let Durability::Relaxed(every) = self.durability {
                 let at = *due.get_or_insert_with(|| Instant::now() + every);
                 if Instant::now() >= at {
@@ -108,29 +134,22 @@ impl Writer {
                 }
             }
         }
-        if self.sync().is_ok() {
-            self.cut_zeros().ok(); // Harmless if left: recovery knows them.
-        }
+        self.close();
     }
 
-    fn cut_zeros(&mut self) -> io::Result<()> {
-        if self.file_len > self.end {
-            self.file.set_len(self.end)?;
-            self.file.sync_all()?;
-            self.file_len = self.end;
+    fn close(mut self) {
+        if let Some(next) = self.next.take() {
+            next.stop.store(true, Ordering::Relaxed);
+            next.file.recv().ok(); // Opening the folder removes what it made.
         }
-        Ok(())
-    }
-
-    fn next(
-        &self,
-        rx: &Receiver<Message>,
-        due: Option<Instant>,
-    ) -> std::result::Result<Message, RecvTimeoutError> {
-        match due {
-            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
-            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        if self.sync().is_ok() && self.file_len > self.end {
+            // Harmless if left: recovery knows zeros.
+            self.file
+                .set_len(self.end)
+                .and_then(|()| self.file.sync_all())
+                .ok();
         }
+        segment::list(&self.dir).ok();
     }
 
     fn sync(&mut self) -> Result<()> {
@@ -154,116 +173,130 @@ impl Writer {
         e
     }
 
-    fn save(&mut self, group: Vec<(WriteBatch, Done)>) {
-        if let Some(e) = &self.stopped {
+    fn save(&mut self, mut group: Vec<(WriteBatch, Done)>) {
+        let mut buf = match &mut group[..] {
+            [(only, _)] => std::mem::take(&mut only.buf),
+            many => {
+                let mut buf = Vec::with_capacity(many.iter().map(|(b, _)| b.buf.len()).sum());
+                many.iter().for_each(|(b, _)| buf.extend_from_slice(&b.buf));
+                buf
+            }
+        };
+        let len = buf.len();
+        if let Err(e) = self.write(&mut buf) {
             for (_, done) in group {
                 done(Err(e.clone()));
             }
             return;
         }
-        if self.end >= self.segment_bytes
-            && let Err(e) = self.roll()
-        {
-            for (_, done) in group {
-                done(Err(e.clone()));
-            }
-            return;
-        }
-        let mut buf = Vec::with_capacity(group.iter().map(|(b, _)| b.size()).sum());
-        let mut lsn = self.lsn;
-        let mut ready = Vec::with_capacity(group.len());
+        self.apply(&buf[..len], self.end - len as u64);
+        let mut lsn = self.lsn - group.iter().map(|(b, _)| b.saves).sum::<u64>();
         for (batch, done) in group {
-            lsn += 1;
-            let changes = self.encode(&mut buf, batch, lsn);
-            ready.push(Encoded { lsn, changes, done });
+            lsn += batch.saves;
+            done(Ok(lsn));
+        }
+    }
+
+    /// Numbers the records in `buf`, writes them and, unless `Relaxed`, flushes.
+    fn write(&mut self, buf: &mut Vec<u8>) -> Result<()> {
+        if let Some(e) = &self.stopped {
+            return Err(e.clone());
+        }
+        let len = buf.len();
+        let target = segment::target(self.segment, self.segment_bytes);
+        if self.end + len as u64 > target && self.end > SEGMENT_HEADER as u64 {
+            self.roll()?;
         }
 
-        let len = buf.len();
+        let mut lsn = self.lsn + 1;
+        let mut at = 0;
+        while at < len {
+            let (size, last) = record::shape(&buf[at..]);
+            // More than four billion saves since the last flush can't happen:
+            // `Relaxed` flushes at least once a minute. Saturating would claim too much.
+            let unsynced = u32::try_from(lsn - 1 - self.synced).expect("flushed too long ago");
+            record::finish(&mut buf[at..at + size], lsn, unsynced);
+            lsn += last as u64;
+            at += size;
+        }
+
         let new_end = self.end + len as u64;
         if new_end > self.file_len && len < SMALL {
-            let ahead = (new_end + AHEAD).min(self.segment_bytes).max(new_end);
+            let ahead = (new_end + AHEAD).min(target).max(new_end);
             buf.resize((ahead - self.end) as usize, 0);
         }
-        let mut written = segment::write_at(&self.file, &buf, self.end);
+        let mut written = segment::write_at(&self.file, buf, self.end);
         if written.as_ref().is_err_and(is_full) && buf.len() > len {
             // There may still be room for the save without the zeros.
             buf.truncate(len);
             written = self
                 .file
                 .set_len(self.end)
-                .and_then(|()| segment::write_at(&self.file, &buf, self.end));
+                .and_then(|()| segment::write_at(&self.file, buf, self.end));
         }
         if let Err(e) = written {
             // Nothing here was confirmed. Put the file back as it was; if that
             // fails too, stop, because the next save would follow a torn one.
             self.file_len = self.end;
-            let error = match self.file.set_len(self.end) {
+            return Err(match self.file.set_len(self.end) {
                 Ok(()) if is_full(&e) => Error::Full,
                 Ok(()) => Error::from(e),
                 Err(_) => self.stop(e),
-            };
-            for r in ready {
-                (r.done)(Err(error.clone()));
-            }
-            return;
+            });
         }
         self.file_len = self.file_len.max(self.end + buf.len() as u64);
         self.end = new_end;
-        self.lsn = lsn;
-        if !matches!(self.durability, Durability::Relaxed(_))
-            && let Err(e) = self.sync()
-        {
-            for r in ready {
-                (r.done)(Err(e.clone()));
-            }
-            return;
+        self.lsn = lsn - 1;
+        if !matches!(self.durability, Durability::Relaxed(_)) {
+            self.sync()?;
         }
-        for r in ready {
-            self.shared.index.apply(r.changes);
-            (r.done)(Ok(r.lsn));
+        if self.next.is_none() && self.end > target / 4 {
+            let id = self.segment + 1;
+            let bytes = segment::target(id, self.segment_bytes);
+            self.next = Some(Preparing::new(self.dir.clone(), id, bytes));
         }
+        Ok(())
     }
 
-    fn encode(&self, buf: &mut Vec<u8>, batch: WriteBatch, lsn: u64) -> Vec<Change> {
-        // More than four billion batches since the last flush can't happen: `Relaxed`
-        // flushes at least once a minute. Saturating would claim too much.
-        let unsynced = u32::try_from(lsn - 1 - self.synced).expect("flushed too long ago");
-        let count = batch.ops.len();
-        let mut changes = Vec::with_capacity(count);
-        for (i, (key, value)) in batch.ops.into_iter().enumerate() {
-            let offset = self.end + buf.len() as u64;
-            record::encode(
-                buf,
-                &Record {
-                    lsn,
-                    unsynced,
-                    delete: value.is_none(),
-                    last: i + 1 == count,
-                    key: &key,
-                    value: value.as_deref().unwrap_or_default(),
-                },
-            );
+    /// Lets readers see the records in `buf`, one save at a time.
+    fn apply(&self, buf: &[u8], start: u64) {
+        let mut changes: Vec<Change> = Vec::with_capacity(1);
+        let mut at = 0;
+        while at < buf.len() {
+            let (size, last) = record::shape(&buf[at..]);
+            let (key, value_len) = record::trusted(&buf[at..at + size]);
             changes.push((
                 key,
-                value.map(|v| Location {
+                value_len.map(|value_len| Location {
                     segment: self.segment,
-                    offset: offset as u32,
-                    value_len: v.len() as u32,
+                    offset: (start + at as u64) as u32,
+                    value_len,
                 }),
             ));
+            at += size;
+            if last {
+                self.shared.index.apply(&changes);
+                changes.clear();
+            }
         }
-        changes
     }
 
     /// Finishes this segment and starts the next one.
     fn roll(&mut self) -> Result<()> {
         self.sync()?;
-        if let Err(e) = self.cut_zeros() {
-            return Err(self.stop(e));
-        }
         let id = self.segment + 1;
-        let file = match segment::create(&self.dir, id, self.lsn + 1) {
-            Ok(f) => Arc::new(f),
+        let bytes = segment::target(id, self.segment_bytes);
+        let prepared = match self.next.take().and_then(|n| n.file.recv().ok()) {
+            Some(Ok(f)) => Ok((f, bytes)),
+            // Do without the zeros: this may be a full disk with a little room left.
+            _ => segment::prepare(&self.dir, id, 0, &AtomicBool::new(false))
+                .map(|f| (f, SEGMENT_HEADER as u64)),
+        };
+        let started = prepared.and_then(|(f, len)| {
+            segment::start(&self.dir, id, self.lsn + 1, f).map(|f| (Arc::new(f), len))
+        });
+        let (file, len) = match started {
+            Ok(s) => s,
             Err(e) if is_full(&e) => return Err(Error::Full),
             Err(e) => return Err(self.stop(e)),
         };
@@ -271,8 +304,28 @@ impl Writer {
         self.file = file;
         self.segment = id;
         self.end = SEGMENT_HEADER as u64;
-        self.file_len = self.end;
+        self.file_len = len;
         Ok(())
+    }
+}
+
+fn next(
+    rx: &Receiver<Message>,
+    due: Option<Instant>,
+    awake_until: Option<Instant>,
+) -> std::result::Result<Message, RecvTimeoutError> {
+    if let Some(until) = awake_until {
+        while Instant::now() < until {
+            match rx.try_recv() {
+                Ok(m) => return Ok(m),
+                Err(TryRecvError::Empty) => std::hint::spin_loop(),
+                Err(TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
+            }
+        }
+    }
+    match due {
+        Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+        None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
     }
 }
 

@@ -102,7 +102,7 @@ fn readers_never_see_half_a_batch() {
     let save = |n: u32| {
         let mut b = WriteBatch::new();
         for k in &keys {
-            b.put(k.as_bytes(), n.to_string().into_bytes());
+            b.put(k.as_bytes(), n.to_string());
         }
         db.write(b).unwrap();
     };

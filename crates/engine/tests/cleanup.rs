@@ -133,12 +133,14 @@ fn a_deleted_value_never_comes_back() {
     assert_eq!(first(&dir), before, "this test needs that file as it was");
 }
 
-/// The files of a folder, by name.
+/// The files of a folder, by name. Without the one that may just be being made for
+/// the next saves.
 fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap())
         .filter(|e| e.file_name() != "LOCK")
+        .filter(|e| !e.file_name().to_string_lossy().ends_with(".new"))
         .map(|e| {
             let name = e.file_name().into_string().unwrap();
             (name, fs::read(e.path()).unwrap())

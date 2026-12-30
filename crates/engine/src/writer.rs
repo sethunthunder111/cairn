@@ -17,6 +17,7 @@ use crate::{
     Durability, Error, Result, Shared,
     batch::WriteBatch,
     cleanup::Request,
+    disk,
     files::{DataFile, Sizes, size},
     index::{Change, Location},
     record::{self, SEGMENT_HEADER},
@@ -69,6 +70,8 @@ pub struct Writer {
     pub file_len: u64,
     pub lsn: u64,
     pub synced: u64,
+    /// A failed save was cut off again, and that isn't flushed yet.
+    pub cut: bool,
     pub stopped: Option<Error>,
     pub next: Option<Preparing>,
     /// Told when a segment is full.
@@ -165,7 +168,9 @@ impl Writer {
         if self.sync().is_ok() && self.file_len > self.end {
             // Harmless if left: recovery knows zeros.
             let file = &self.file.file;
-            file.set_len(self.end).and_then(|()| file.sync_all()).ok();
+            disk::set_len(file, self.end)
+                .and_then(|()| disk::sync(file))
+                .ok();
         }
         segment::remove_unfinished(&self.dir).ok();
     }
@@ -174,11 +179,12 @@ impl Writer {
         if let Some(e) = &self.stopped {
             return Err(e.clone());
         }
-        if self.synced < self.lsn {
-            if let Err(e) = self.file.file.sync_data() {
+        if self.synced < self.lsn || self.cut {
+            if let Err(e) = disk::sync_data(&self.file.file) {
                 return Err(self.stop(e));
             }
             self.synced = self.lsn;
+            self.cut = false;
         }
         Ok(())
     }
@@ -230,6 +236,11 @@ impl Writer {
         if let Some(e) = &self.stopped {
             return Err(e.clone());
         }
+        if self.cut {
+            // Otherwise a power cut could leave the start of this save with the end
+            // of the failed one, and together they could look like a whole save.
+            self.sync()?;
+        }
         let len = buf.len();
         let target = segment::target(self.segment, self.segment_bytes);
         if self.end + len as u64 > target && self.end > SEGMENT_HEADER as u64 {
@@ -253,21 +264,19 @@ impl Writer {
             let ahead = (new_end + AHEAD).min(target).max(new_end);
             buf.resize((ahead - self.end) as usize, 0);
         }
-        let mut written = segment::write_at(&self.file.file, buf, self.end);
+        let mut written = disk::write_at(&self.file.file, buf, self.end);
         if written.as_ref().is_err_and(is_full) && buf.len() > len {
             // There may still be room for the save without the zeros.
             buf.truncate(len);
-            written = self
-                .file
-                .file
-                .set_len(self.end)
-                .and_then(|()| segment::write_at(&self.file.file, buf, self.end));
+            written = disk::set_len(&self.file.file, self.end)
+                .and_then(|()| disk::write_at(&self.file.file, buf, self.end));
         }
         if let Err(e) = written {
             // Nothing here was confirmed. Put the file back as it was; if that
             // fails too, stop, because the next save would follow a torn one.
             self.file_len = self.end;
-            return Err(match self.file.file.set_len(self.end) {
+            self.cut = true;
+            return Err(match disk::set_len(&self.file.file, self.end) {
                 Ok(()) if is_full(&e) => Error::Full,
                 Ok(()) => Error::from(e),
                 Err(_) => self.stop(e),

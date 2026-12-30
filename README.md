@@ -74,6 +74,7 @@ cargo test --release
 bun install && bun run build && bun test packages
 bun run bench                                       # against bun:sqlite and lmdb-js
 SCREE_KILLS=1000 cargo test --release --test kill   # a longer crash test
+SCREE_RUNS=5000 cargo test --release -p scree-engine --features simulate --test power   # power cuts, Linux and macOS
 ```
 
-The crash test kills a process while it saves, opens what is left, and checks that every confirmed save is there and whole. Another set of tests makes the damage a power cut can leave: the log cut at every byte, every byte flipped, and disk sectors that never arrived. No test has cut the power of a real machine yet.
+The crash test kills a process while it saves, opens what is left, and checks that every confirmed save is there and whole. Another set of tests makes the damage a power cut can leave: the log cut at every byte, every byte flipped, and disk sectors that never arrived. And `power.rs` runs the engine on a made-up disk that fails now and then, and cuts its power at random moments: of everything that wasn't flushed by then, each piece is there or isn't, in any mix. No test has cut the power of a real machine yet.

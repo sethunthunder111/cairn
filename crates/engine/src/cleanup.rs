@@ -8,9 +8,7 @@
 //! Saves and reads go on meanwhile. A file that is still being saved to is left alone.
 
 use std::{
-    fs::{self, File},
-    io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -21,7 +19,7 @@ use std::{
 };
 
 use crate::{
-    Error, Result, Shared,
+    Error, Result, Shared, disk,
     files::{DataFile, Sizes, size},
     index::Location,
     record::{self, PACK_HEADER, Pack},
@@ -42,15 +40,18 @@ pub struct Cleaner {
     pub writer: Sender<Message>,
     pub stop: Arc<AtomicBool>,
     pub segment_bytes: u64,
+    /// Set when it isn't certain which files a crash would leave. Another clean-up
+    /// could then make a pack that overlaps with one that is there already.
+    pub stuck: Option<Error>,
 }
 
 impl Cleaner {
-    pub fn run(self, requests: Receiver<Request>) {
+    pub fn run(mut self, requests: Receiver<Request>) {
         for request in requests {
             if self.stop.load(Relaxed) {
                 break;
             }
-            let mut result = Ok(());
+            let mut result = self.stuck.clone().map_or(Ok(()), Err);
             while result.is_ok()
                 && !self.stop.load(Relaxed)
                 && let Some(files) = self.shared.finished()
@@ -67,7 +68,7 @@ impl Cleaner {
     }
 
     /// Puts what is needed of `files[from..to]` into one file.
-    fn pack(&self, files: &[Arc<DataFile>], from: usize, to: usize) -> Result<()> {
+    fn pack(&mut self, files: &[Arc<DataFile>], from: usize, to: usize) -> Result<()> {
         let old = &files[from..to];
         let mut pack = Pack {
             ids: (old[0].ids.0, old[old.len() - 1].ids.1),
@@ -86,7 +87,7 @@ impl Cleaner {
             deletes_needed_after(&files[..from]),
         );
         let (sizes, moved) = made.inspect_err(|_| {
-            fs::remove_file(&unfinished).ok(); // Give the space back.
+            disk::remove(&unfinished).ok(); // Give the space back.
         })?;
         // What replaced the records we left out may still be only in the system's
         // memory, in the `Relaxed` mode. It has to be on disk before they go.
@@ -97,8 +98,22 @@ impl Cleaner {
         self.writer.send(Message::Sync(done)).ok();
         rx.recv().unwrap_or(Err(Error::Closed))?;
 
-        fs::rename(&unfinished, &path)?;
-        segment::sync_dir(&self.dir)?;
+        disk::rename(&unfinished, &path)?;
+        self.take_over(old, path, pack, sizes, moved)
+            .inspect_err(|e| self.stuck = Some(e.clone()))
+    }
+
+    /// The pack has its name now. If anything fails from here on, both it and the old
+    /// files stay until the folder is opened again.
+    fn take_over(
+        &self,
+        old: &[Arc<DataFile>],
+        path: PathBuf,
+        pack: Pack,
+        sizes: Sizes,
+        moved: Vec<Moved>,
+    ) -> Result<()> {
+        disk::sync_dir(&self.dir)?;
         let new = DataFile {
             file: segment::open(&path)?,
             path: path.clone(),
@@ -112,20 +127,19 @@ impl Cleaner {
         // A pack that was packed again by itself keeps its name, and is gone already.
         for f in old.iter().filter(|f| f.path != path) {
             // If this fails, opening the folder does it.
-            fs::remove_file(&f.path).ok();
+            disk::remove(&f.path).ok();
         }
         Ok(())
     }
 
     fn fill(
         &self,
-        path: &PathBuf,
+        path: &Path,
         old: &[Arc<DataFile>],
         pack: &mut Pack,
         deletes_after: u64,
     ) -> Result<(Sizes, Vec<Moved>)> {
-        let mut out = File::create(path)?;
-        out.write_all(&[0; PACK_HEADER])?;
+        let out = disk::create(path)?;
         let sizes = Sizes::default();
         let mut moved = vec![];
         let mut buf = Vec::with_capacity(STRETCH + (64 << 10));
@@ -169,8 +183,8 @@ impl Cleaner {
                 }
                 offset += r.len();
                 if buf.len() >= STRETCH {
-                    out.write_all(&buf)?;
-                    out.sync_data()?;
+                    disk::write_at(&out, &buf, at - buf.len() as u64)?;
+                    disk::sync_data(&out)?;
                     buf.clear();
                 }
                 if offset - rested >= STRETCH {
@@ -183,10 +197,10 @@ impl Cleaner {
                 }
             }
         }
-        out.write_all(&buf)?;
+        disk::write_at(&out, &buf, at - buf.len() as u64)?;
         pack.bytes = at - PACK_HEADER as u64;
-        segment::write_at(&out, &record::encode_pack_header(pack), 0)?;
-        out.sync_all()?;
+        disk::write_at(&out, &record::encode_pack_header(pack), 0)?;
+        disk::sync(&out)?;
         Ok((sizes, moved))
     }
 }

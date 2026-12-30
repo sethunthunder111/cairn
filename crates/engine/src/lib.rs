@@ -15,16 +15,20 @@
 mod batch;
 mod cleanup;
 mod crc32;
+mod disk;
 mod error;
 mod files;
 mod index;
 mod record;
 mod recovery;
 mod segment;
+#[cfg(feature = "simulate")]
+pub mod simulate;
 mod writer;
 
 use std::{
     fs::{self, File, TryLockError},
+    io,
     path::Path,
     sync::{
         Arc, PoisonError, RwLock,
@@ -144,7 +148,7 @@ pub struct Engine {
     writer: Option<JoinHandle<()>>,
     cleaner: Option<(Sender<Request>, Arc<AtomicBool>, JoinHandle<()>)>,
     report: Report,
-    _lock: File,
+    lock: File,
 }
 
 impl Engine {
@@ -160,7 +164,7 @@ impl Engine {
             Durability::Relaxed(d) => Durability::Relaxed(d.min(Duration::from_secs(60))),
             d => d,
         };
-        fs::create_dir_all(dir)?;
+        create_folder(dir)?;
         let lock = File::options()
             .create(true)
             .truncate(false)
@@ -204,6 +208,7 @@ impl Engine {
             writer: tx.clone(),
             stop: stop.clone(),
             segment_bytes: options.segment_bytes,
+            stuck: None,
         };
         let writer = Writer {
             dir: dir.into(),
@@ -217,6 +222,7 @@ impl Engine {
             file_len: found.file_len,
             lsn: found.lsn,
             synced: found.lsn,
+            cut: false,
             stopped: None,
             next: None,
             cleaner: options.clean_up.then(|| ask.clone()),
@@ -236,7 +242,7 @@ impl Engine {
             writer: Some(writer),
             cleaner: Some((ask, stop, cleaner)),
             report: found.report,
-            _lock: lock,
+            lock,
         })
     }
 
@@ -399,6 +405,24 @@ impl Engine {
     }
 }
 
+/// The folder has to survive a power cut too, and so do those around it if they are new.
+fn create_folder(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let parent = match dir.parent() {
+        Some(p) if p.as_os_str().is_empty() => Path::new("."),
+        Some(p) => p,
+        None => return fs::create_dir(dir),
+    };
+    create_folder(parent)?;
+    match fs::create_dir(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    disk::sync_dir(parent)
+}
+
 /// Finishes the saves already queued, flushes and lets go of the folder.
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -412,5 +436,8 @@ impl Drop for Engine {
         if let Some(w) = self.writer.take() {
             w.join().ok();
         }
+        // Closing the file isn't enough if the app is starting another program right
+        // now, because that holds a copy of it for a moment.
+        self.lock.unlock().ok();
     }
 }

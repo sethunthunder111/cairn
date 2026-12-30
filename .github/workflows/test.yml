@@ -16,6 +16,12 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --release -- --nocapture
+      # Power cuts and failing disks, on a made-up disk.
+      - if: runner.os == 'Linux'
+        run: cargo clippy -p scree-engine --features simulate --all-targets -- -D warnings
+      - if: runner.os == 'Linux'
+        env: { SCREE_RUNS: 5000 }
+        run: cargo test --release -p scree-engine --features simulate --test power -- --nocapture
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
       - run: bunx tsc -p .

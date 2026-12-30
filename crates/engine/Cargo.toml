@@ -8,3 +8,11 @@ description = "Storage engine: an append-only log with one writer and checksumme
 
 # No dependencies on purpose. Ask before adding one (see CLAUDE.md).
 [dependencies]
+
+[features]
+# For `tests/power.rs`: a made-up disk that fails, and that notes every step.
+simulate = []
+
+[[test]]
+name = "power"
+required-features = ["simulate"]

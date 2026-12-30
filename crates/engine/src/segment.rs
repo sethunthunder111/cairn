@@ -2,12 +2,12 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use crate::record;
+use crate::{disk, record};
 
 pub fn path(dir: &Path, id: u32) -> PathBuf {
     dir.join(format!("{id:010}.log"))
@@ -55,7 +55,7 @@ pub fn remove_unfinished(dir: &Path) -> io::Result<()> {
         if let Some(name) = entry.file_name().to_str()
             && name.strip_suffix(".new").is_some_and(|n| ids(n).is_some())
         {
-            fs::remove_file(entry.path())?;
+            disk::remove(&entry.path())?;
         }
     }
     Ok(())
@@ -90,31 +90,31 @@ const FIRST: u64 = 1 << 20;
 /// already has, because the disk's own records about the file don't change.
 pub fn prepare(dir: &Path, id: u32, bytes: u64, stop: &AtomicBool) -> io::Result<File> {
     let path = unfinished(&path(dir, id));
-    let mut f = File::create(&path)?;
+    let f = disk::create(&path)?;
     let zeros = vec![0; 1 << 20];
-    let mut left = bytes as usize;
-    while left > 0 && !stop.load(Ordering::Relaxed) {
-        let n = left.min(zeros.len());
-        if let Err(e) = f.write_all(&zeros[..n]) {
+    let mut at = 0;
+    while at < bytes && !stop.load(Ordering::Relaxed) {
+        let n = (bytes - at).min(zeros.len() as u64);
+        if let Err(e) = disk::write_at(&f, &zeros[..n as usize], at) {
             drop(f);
-            fs::remove_file(&path).ok(); // Give the space back.
+            disk::remove(&path).ok(); // Give the space back.
             return Err(e);
         }
-        left -= n;
+        at += n;
     }
-    f.sync_all()?;
+    disk::sync(&f)?;
     Ok(f)
 }
 
 /// Writes the header while the file has another name and then renames it, so a
 /// segment either exists with a whole header or not at all.
 pub fn start(dir: &Path, id: u32, first_lsn: u64, prepared: File) -> io::Result<File> {
-    write_at(&prepared, &record::encode_segment_header(id, first_lsn), 0)?;
-    prepared.sync_all()?;
+    disk::write_at(&prepared, &record::encode_segment_header(id, first_lsn), 0)?;
+    disk::sync(&prepared)?;
     drop(prepared); // Windows can't rename an open file in every setup.
     let done = path(dir, id);
-    fs::rename(unfinished(&done), &done)?;
-    sync_dir(dir)?;
+    disk::rename(&unfinished(&done), &done)?;
+    disk::sync_dir(dir)?;
     open(&done)
 }
 
@@ -122,26 +122,9 @@ pub fn open(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).write(true).open(path)
 }
 
-/// Makes file creations and renames in `dir` survive a power cut.
-#[cfg(unix)]
-pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
-/// Windows has no way to flush a folder; NTFS journals these changes itself.
-#[cfg(not(unix))]
-pub fn sync_dir(_: &Path) -> io::Result<()> {
-    Ok(())
-}
-
 #[cfg(unix)]
 pub fn read_at(f: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::read_exact_at(f, buf, offset)
-}
-
-#[cfg(unix)]
-pub fn write_at(f: &File, buf: &[u8], offset: u64) -> io::Result<()> {
-    std::os::unix::fs::FileExt::write_all_at(f, buf, offset)
 }
 
 #[cfg(windows)]
@@ -152,23 +135,6 @@ pub fn read_at(f: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> 
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => {
                 buf = &mut buf[n..];
-                offset += n as u64;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-pub fn write_at(f: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        match f.seek_write(buf, offset) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => {
-                buf = &buf[n..];
                 offset += n as u64;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}

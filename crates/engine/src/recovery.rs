@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    Error, Recovery, Result,
+    Error, Recovery, Result, disk,
     files::{DataFile, Sizes, size},
     index::{Index, Location},
     record::{self, HEADER, HeaderError, PACK_HEADER, Record, SEGMENT_HEADER},
@@ -38,6 +38,9 @@ pub struct Recovered {
 
 pub fn recover(dir: &Path, mode: Recovery) -> Result<Recovered> {
     segment::remove_unfinished(dir)?;
+    // The last process may have ended between a rename and the flush after it. From
+    // here on the names count: files are removed and saved to because of them.
+    disk::sync_dir(dir)?;
     let mut out = Recovered {
         index: Index::new(),
         files: vec![],
@@ -52,7 +55,7 @@ pub fn recover(dir: &Path, mode: Recovery) -> Result<Recovered> {
         if ids.1 <= covered {
             // A pack stands for it, and was read whole. The process ended before
             // it could remove this one.
-            fs::remove_file(&path)?;
+            disk::remove(&path)?;
             continue;
         }
         let corrupt = |offset: usize, reason| Error::Corrupt {
@@ -119,10 +122,11 @@ pub fn recover(dir: &Path, mode: Recovery) -> Result<Recovered> {
                 });
             }
             let copy = dir.join(format!("{:010}-{good}.trimmed", ids.0));
-            fs::write(&copy, tail)?;
-            File::options().write(true).open(&copy)?.sync_all()?;
-            segment::sync_dir(dir)?;
-            file.set_len(good as u64)?;
+            let kept = disk::create(&copy)?;
+            disk::write_at(&kept, tail, 0)?;
+            disk::sync(&kept)?;
+            disk::sync_dir(dir)?;
+            disk::set_len(file, good as u64)?;
             file_len = good;
             out.report.trimmed_bytes = tail.len() as u64;
             out.report.trimmed_to = Some(copy);
@@ -130,7 +134,11 @@ pub fn recover(dir: &Path, mode: Recovery) -> Result<Recovered> {
         if is_last {
             // After a crash of the process alone, the last saves may still be only
             // in the system's memory. New records will claim they are on disk.
-            file.sync_all()?;
+            // They are written again, because if a flush of them failed, the system
+            // may have forgotten that they aren't there and just say yes to this one.
+            let from = unsure(&buf[..good]);
+            disk::write_at(file, &buf[from..good], from as u64)?;
+            disk::sync(file)?;
             out.end = good as u64;
             out.file_len = file_len as u64;
         }
@@ -195,6 +203,19 @@ fn replay(buf: &[u8], out: &mut Recovered) -> usize {
         }
     }
     good
+}
+
+/// Where the records start that no later one says are on disk.
+fn unsure(buf: &[u8]) -> usize {
+    let mut starts = vec![];
+    let (mut at, mut synced_to) = (SEGMENT_HEADER, 0);
+    while let Some(r) = record::decode(&buf[at..]) {
+        starts.push((r.lsn, at));
+        synced_to = r.synced_to();
+        at += r.len();
+    }
+    let sure = starts.partition_point(|&(lsn, _)| lsn <= synced_to);
+    starts.get(sure).map_or(at, |&(_, at)| at)
 }
 
 /// Applies every record, and returns where the good data ends.

@@ -31,6 +31,7 @@ export const native = createRequire(import.meta.url)("../scree.node") as {
   list(db: Db, collection: number): Promise<object>;
   readList(db: Db, list: object, from: number, count: number): Promise<string>;
   build(db: Db, collection: number): Promise<Problem>;
+  takeFilter(db: Db): Promise<{ words: Uint32Array; room: number }>;
   first(db: Db, collection: number, index: number, value: string): string | null;
   matches(doc: string, conditions: Condition[]): boolean;
   find(db: Db, query: Query): Promise<Found>;

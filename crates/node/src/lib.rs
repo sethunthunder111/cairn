@@ -4,7 +4,7 @@ use std::{cell::RefCell, mem::ManuallyDrop, sync::Arc, time::Duration};
 
 use napi::{
     Env, JsString, Status, Task,
-    bindgen_prelude::{AsyncTask, Error, FnArgs, Function, Result},
+    bindgen_prelude::{AsyncTask, Error, FnArgs, Function, Result, Uint32Array},
     threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
 };
 use napi_derive::napi;
@@ -98,7 +98,7 @@ macro_rules! plain_result {
         }
     )*};
 }
-plain_result!(String, Problem, FoundDocs, Listed);
+plain_result!(String, Problem, FoundDocs, Listed, FilterOf);
 
 /// The documents of a collection, by key and place on disk. JavaScript only holds it.
 #[napi]
@@ -224,6 +224,25 @@ pub fn build(db: u32, collection: u32) -> Result<AsyncTask<Work<Problem>>> {
                 sample: None,
                 ids: Some(ids.into()),
             },
+        })
+    }))
+}
+
+#[napi(object)]
+pub struct FilterOf {
+    pub words: Uint32Array,
+    pub room: u32,
+}
+
+/// What `build` came across, for `filter.ts`.
+#[napi(ts_return_type = "Promise<FilterOf>")]
+pub fn take_filter(db: u32) -> Result<AsyncTask<Work<FilterOf>>> {
+    let docs = docs(db)?;
+    Ok(work(move || {
+        let (words, room) = docs.take_filter();
+        Ok(FilterOf {
+            words: words.into(),
+            room: room as u32,
         })
     }))
 }

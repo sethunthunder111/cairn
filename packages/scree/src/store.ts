@@ -36,9 +36,10 @@ export class Store {
   #reads = new Set<Promise<unknown>>();
   #closing = false;
   #cache: Cache;
-
+  readonly answers: Answers;
   private constructor(cacheBytes: number) {
-    this.#cache = new Cache(cacheBytes);
+    this.#cache = new Cache(cacheBytes * 0.75);
+    this.answers = new Answers(cacheBytes * 0.25);
   }
 
   /** `cacheBytes` counts JSON text; the parsed documents take a few times that. */
@@ -169,6 +170,40 @@ export function freeze<T>(value: T): T {
 }
 
 /**
+ * What searches found, kept once the same one is asked twice with no save in
+ * between. `changes` counts the confirmed saves that could make an answer wrong.
+ */
+export class Answers {
+  #cache: Cache;
+  /** Hashes of the last searches, each in its own place, so that new ones cost next to nothing. */
+  #seen = new Int32Array(1 << 12);
+
+  constructor(bytes: number) {
+    this.#cache = new Cache(bytes);
+  }
+
+  /** Whether this search was just asked, and nothing was saved since. If not, it's remembered that it was now. */
+  again(search: string, changes: number): boolean {
+    let h = changes | 0;
+    for (let i = 0; i < search.length; i++) h = (Math.imul(h, 31) + search.charCodeAt(i)) | 0;
+    const at = (h ^ (h >>> 15)) & (this.#seen.length - 1);
+    if (this.#seen[at] === h) return true;
+    this.#seen[at] = h;
+    return false;
+  }
+
+  /** What `keep` was given, if nothing was saved since. */
+  get<T>(search: string, changes: number): T | undefined {
+    const hit = this.#cache.get(search) as { answer: T; changes: number } | undefined;
+    return hit?.changes === changes ? hit.answer : undefined;
+  }
+
+  keep(search: string, changes: number, answer: unknown, size: number) {
+    this.#cache.set(search, { answer: freeze(answer), changes }, size + 2 * search.length + 200);
+  }
+}
+
+/**
  * Keeps what was used lately. Two maps instead of a list in order: a document
  * that isn't used while the new map fills up goes when the maps change places.
  */
@@ -207,6 +242,7 @@ class Cache {
 
   set(key: string, doc: unknown, size: number) {
     if (size > this.#half) return;
+    this.delete(key);
     if (this.#size + size > this.#half) {
       this.#old = this.#new;
       this.#new = new Map();

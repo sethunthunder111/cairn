@@ -514,3 +514,74 @@ test("a killed app loses nothing it was told is saved", async () => {
   // @ts-expect-error a list has no order
   collection(Player, { index: ["tags"] });
 };
+
+test("a search that is asked again and again never misses a confirmed save", async () => {
+  const { players } = db;
+  const all = new Map<string, number>();
+  const newest = () => players.find().sort("-coins").limit(5);
+  for (let i = 0; i < 300; i++) {
+    const id = `p${i % 40}`;
+    // Asked while the save is on its way, so an old answer could be kept by mistake.
+    const saves: PromiseLike<unknown>[] = [
+      i % 7 === 3
+        ? players.delete(id).then(() => all.delete(id))
+        : players.put({ id, email: `${id}@example.com`, name: id, coins: i }).then(() => all.set(id, i)),
+    ];
+    if (i % 3 > 0) saves.push(newest());
+    await Promise.all(saves);
+    for (let again = 0; again < 3; again++) {
+      const coins = [...all.values()].sort((a, b) => b - a);
+      expect((await newest()).map((p) => p.coins)).toEqual(coins.slice(0, 5));
+      expect(await players.find({ coins: { $gt: 100 } }).count()).toBe(coins.filter((c) => c > 100).length);
+    }
+  }
+  const mine = await newest();
+  mine.length = 0;
+  expect(await newest()).toHaveLength(5);
+});
+
+test("after a reopen, every id and unique value is still taken", async () => {
+  const odd = ['a"b', "a\\b", "තේ", "é", "\u007f", "~"];
+  const ids = [...odd, ...Array.from({ length: 3000 }, (_, i) => `id${i}`)];
+  const codes = collection(z.object({ id: z.string(), code: z.union([z.string(), z.number()]) }), { unique: ["code"] });
+  const path = join(dir, "codes");
+  let codesDb = await scree(path, { codes });
+  await codesDb.codes.insertMany(ids.map((id, i) => ({ id, code: i % 3 ? `${id}\n` : i / 7 })));
+  await codesDb.close();
+  codesDb = await scree(path, { codes });
+  try {
+    for (const [i, id] of ids.entries()) {
+      await fails(codesDb.codes.insert({ id, code: "new" }), "unique", "id");
+      await fails(codesDb.codes.insert({ id: "new", code: i % 3 ? `${id}\n` : i / 7 }), "unique", "code");
+    }
+  } finally {
+    await codesDb.close();
+  }
+});
+
+test("a slow search that a save overtook isn't remembered", async () => {
+  const { players } = db;
+  const same = () => players.find({ name: "Same" });
+  await players.insertMany(
+    Array.from({ length: 200 }, (_, i) => ({ id: `${i}`, email: `${i}@example.com`, name: "Same" })),
+  );
+  const { find } = native;
+  const saved = Promise.withResolvers<void>();
+  native.find = async (...query) => {
+    const found = await find(...query);
+    await saved.promise;
+    return found;
+  };
+  try {
+    // The second one is a repeat, so it would be kept.
+    const early = [same().then((d) => d.length), same().then((d) => d.length)];
+    await Bun.sleep(50);
+    await players.insert({ email: "new@example.com", name: "Same" });
+    saved.resolve();
+    expect(await Promise.all(early)).toEqual([200, 200]);
+    // Twice, because only a repeat looks at what was kept.
+    for (let i = 0; i < 2; i++) expect(await same()).toHaveLength(201);
+  } finally {
+    native.find = find;
+  }
+});

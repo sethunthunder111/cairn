@@ -5,6 +5,7 @@
 // way to the disk, the save waits for that first and then looks again. So nothing
 // is ever built on a save that may still fail.
 
+import { Filter } from "./filter";
 import { type Condition, fromNative, native, type Problem, ScreeError } from "./native";
 import { type Durability, freeze, type Group, Store } from "./store";
 import type {
@@ -66,6 +67,9 @@ export async function scree<const C extends Record<string, Defined<any>>>(
       all.push(info);
       db[name] = calls(saver, info);
     }
+    const { words, room } = await store.read(() => native.takeFilter(store.db));
+    saver.known = new Filter(words, room);
+    for (const info of all) for (const name of info.defaultNames) saver.known.add(name);
   } catch (e) {
     await store.close();
     throw fromNative(e);
@@ -86,6 +90,10 @@ class Info {
   readonly number: number;
   readonly prefix: string;
   readonly indexes: { field: string; unique: boolean }[];
+  /** Unique values that old documents have only by default. */
+  readonly defaultNames: string[] = [];
+  /** Goes up with every save that was confirmed. */
+  changes = 0;
   readonly watchers = new Set<{ conditions: Condition[]; changed: (c: Changed<any>) => void }>();
 
   constructor(
@@ -162,7 +170,10 @@ class Info {
   /** Tells Rust what documents without this field have in it. */
   learn({ field, sample }: Problem) {
     const value = this.fix(JSON.parse(sample!))[JSON.parse(`"${field}"`)];
-    native.setDefault(this.store.db, this.number, field!, value === undefined ? undefined : json(value));
+    const text = value === undefined ? undefined : json(value);
+    native.setDefault(this.store.db, this.number, field!, text);
+    const i = this.indexes.findIndex((x) => x.unique && inJson(x.field) === field);
+    if (i >= 0 && text !== undefined) this.defaultNames.push(uniqueKey(this, i, text));
   }
 
   key(id: unknown): string {
@@ -235,27 +246,33 @@ type Made = {
 
 class Saver {
   #unconfirmed: Made[] = [];
+  /** Every key and unique value there is, and some there are not. */
+  known!: Filter;
 
   constructor(readonly store: Store) {
     store.answered = (group, saved) => {
       if (this.#unconfirmed[0]?.group !== group) return;
       const { touched } = this.#unconfirmed.shift()!;
-      if (saved) for (const t of touched) if (t.info.watchers.size > 0) tell(t);
+      for (const t of touched) {
+        t.info.changes++;
+        if (saved && t.info.watchers.size > 0) tell(t);
+      }
     };
   }
 
-  /** Does all of the steps or none, and returns the documents they touched. */
-  async save(steps: Step[]): Promise<Touched[]> {
-    for (;;) {
-      try {
-        const touched = this.#work(steps);
-        const group = this.#queue(touched);
-        if (group) await group.done.promise;
-        return touched;
-      } catch (e) {
-        if (!(e instanceof Busy)) throw e;
-        await e.group.done.promise.catch(() => {});
-      }
+  /**
+   * Does all of the steps or none, and then hands the documents they touched to
+   * `result`. Written without `async`, because each of those costs a promise more.
+   */
+  save<T>(steps: Step[], result: (touched: Touched[]) => T): Promise<T> {
+    try {
+      const touched = this.#work(steps);
+      const group = this.#queue(touched);
+      return group ? group.done.promise.then(() => result(touched)) : Promise.resolve(result(touched));
+    } catch (e) {
+      if (!(e instanceof Busy)) return Promise.reject(e);
+      const again = () => this.save(steps, result);
+      return e.group.done.promise.then(again, again);
     }
   }
 
@@ -277,8 +294,11 @@ class Saver {
       const { info, id, key } = step;
       let t = byKey?.get(key);
       if (t === undefined) {
-        const ahead = this.#ahead(key);
-        const before = (ahead ? ahead.values.get(key) : info.read(key)) as Fields | undefined;
+        let before: Fields | undefined;
+        if (!this.known.isNew(key)) {
+          const ahead = this.#ahead(key);
+          before = (ahead ? ahead.values.get(key) : info.read(key)) as Fields | undefined;
+        }
         t = { info, key, id, before, now: before, old: [], next: [] };
         touched.push(t);
         byKey?.set(key, t);
@@ -317,7 +337,7 @@ class Saver {
         const name = uniqueKey(info, i, text);
         const twice = taken?.has(name);
         taken?.add(name);
-        if (!twice && old[i] === text) continue;
+        if (!twice && (old[i] === text || this.known.isNew(name))) continue;
         const ahead = this.#ahead(name);
         const owner = ahead ? (ahead.values.get(name) as string | null) : native.first(info.store.db, info.number, i, text);
         // The owner may be giving it up in this same save.
@@ -370,7 +390,10 @@ class Saver {
     }
     // First, because another document in this save may have taken the value.
     for (const name of freed) made.values.set(name, null);
-    for (let i = 0; i < names.length; i++) made.values.set(names[i]!, values[i]);
+    for (let i = 0; i < names.length; i++) {
+      this.known.add(names[i]!);
+      made.values.set(names[i]!, values[i]);
+    }
     for (const t of touched) if (t.now !== t.before) made.touched.push(t);
     return group;
   }
@@ -411,8 +434,16 @@ const steps = {
 
 function calls(saver: Saver, info: Info): Collection<any, any> {
   const { store } = info;
-  const one = async (step: Step) => (await saver.save([step]))[0]!;
-  const saved = async (step: Step) => (await one(step)).now as Doc<any>;
+  const now = (touched: Touched[]) => touched[0]!.now as Doc<any>;
+  const save = <T>(step: () => Step, result: (touched: Touched[]) => T): Promise<T> => {
+    let ready: Step;
+    try {
+      ready = step();
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    return saver.save([ready], result);
+  };
   return {
     async get(by: string | Fields) {
       if (typeof by === "string") return info.read(info.key(by));
@@ -435,7 +466,7 @@ function calls(saver: Saver, info: Info): Collection<any, any> {
       }
       return docs;
     },
-    insert: async (doc) => saved(steps.insert(info, doc)),
+    insert: (doc) => save(() => steps.insert(info, doc), now),
     async insertMany(docs) {
       const all: Step[] = [];
       for (const doc of docs) {
@@ -443,11 +474,11 @@ function calls(saver: Saver, info: Info): Collection<any, any> {
         if (all.length % SOME === 0) await pause();
       }
       // Each is another document, or it would have failed.
-      return (await saver.save(all)).map((t) => t.now as Doc<any>);
+      return saver.save(all, (touched) => touched.map((t) => t.now as Doc<any>));
     },
-    put: async (doc) => saved(steps.put(info, doc)),
-    update: async (id, patch, options) => saved(steps.update(info, id, patch, options)),
-    delete: async (id) => (await one(steps.delete(info, id))).before !== undefined,
+    put: (doc) => save(() => steps.put(info, doc), now),
+    update: (id, patch, options) => save(() => steps.update(info, id, patch, options), now),
+    delete: (id) => save(() => steps.delete(info, id), (touched) => touched[0]!.before !== undefined),
     find: (where = {}) => new Search(info, conditions(info, where)),
     watch(where, changed) {
       const w = { conditions: conditions(info, where), changed };
@@ -478,7 +509,7 @@ async function write(saver: Saver, all: Info[], list: (tx: unknown) => unknown):
   if (list(tx) !== undefined) {
     throw new ScreeError("invalid", "the function for db.write can't return anything, so it can't be async either");
   }
-  await saver.save(todo);
+  await saver.save(todo, () => {});
 }
 
 /** Checks a `where` and writes it the way Rust takes it. */
@@ -570,14 +601,30 @@ class Search implements Query<any> {
     }
   }
 
+  /** The same for the same search. No document's key has a control character. */
+  #name(what: string) {
+    const tests = this.#conditions.length === 0 ? "" : JSON.stringify(this.#conditions);
+    return `\x1f${what}${this.#info.number}\x1f${this.#down ? "-" : ""}${inJson(this.#sort ?? "")}\x1f${this.#limit ?? ""}\x1f${tests}`;
+  }
+
   async #docs(): Promise<Doc<any>[]> {
+    const { store, fix, changes } = this.#info;
+    const name = this.#name("docs");
+    const again = store.answers.again(name, changes);
+    const kept = again && store.answers.get<Doc<any>[]>(name, changes);
+    if (kept) return kept.slice();
     const { pages } = await this.#run(false);
     const docs: Doc<any>[] = [];
+    let size = 0;
     for (const [i, page] of pages.entries()) {
       if (i > 0) await pause();
-      for (const old of JSON.parse(page)) docs.push(this.#info.fix(old));
+      for (const old of JSON.parse(page)) docs.push(fix(old));
+      size += page.length;
     }
-    return docs;
+    if (!again) return docs;
+    // Under the old number, so that a save confirmed meanwhile makes it useless.
+    store.answers.keep(name, changes, docs, size);
+    return docs.slice();
   }
 
   // biome-ignore lint/suspicious/noThenProperty: a query can be awaited.
@@ -593,7 +640,14 @@ class Search implements Query<any> {
   }
 
   async count() {
-    return (await this.#run(true)).count;
+    const { store, changes } = this.#info;
+    const name = this.#name("count");
+    const again = store.answers.again(name, changes);
+    const kept = again ? store.answers.get<number>(name, changes) : undefined;
+    if (kept !== undefined) return kept;
+    const { count } = await this.#run(true);
+    if (again) store.answers.keep(name, changes, count, 0);
+    return count;
   }
 
   async explain() {

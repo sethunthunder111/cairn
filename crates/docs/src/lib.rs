@@ -8,13 +8,14 @@
 //! documents: the value of a field they don't have ([`Docs::set_default`]), or a
 //! whole new text ([`Docs::set_upgraded`]).
 
+mod filter;
 mod json;
 mod query;
 
 use std::{
     collections::{BTreeSet, HashMap},
     ops::{Bound, Range},
-    sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 pub use query::{Condition, Found, Query, Test};
@@ -42,6 +43,8 @@ pub struct Docs {
     pub engine: Engine,
     // Shared with saves on their way, which must not keep the engine itself alive.
     state: Arc<RwLock<State>>,
+    /// Of all keys and unique values that `build` came across.
+    hashes: Mutex<Vec<u32>>,
 }
 
 type State = Vec<Collection>;
@@ -94,6 +97,7 @@ impl Docs {
         Self {
             engine,
             state: Arc::default(),
+            hashes: Mutex::default(),
         }
     }
 
@@ -165,9 +169,15 @@ impl Docs {
         let mut state = self.state_mut();
         let c = &mut state[collection];
         let mut reader = files.reader();
+        let mut hashes: Vec<u32> = docs.iter().map(|(key, _)| filter::hash(&[key])).collect();
         if c.indexes.is_empty() {
+            self.keep(hashes);
             return Ok(Built::Done);
         }
+        // As `uniqueKey` in `scree.ts` writes them.
+        let names: Vec<String> = (0..c.indexes.len())
+            .map(|i| format!("{collection}\x1F{i}\x1F"))
+            .collect();
         let mut entries: Vec<Vec<Bytes>> = c.indexes.iter().map(|_| vec![]).collect();
         let mut docs = docs.into_iter().peekable();
         while let Some((key, at)) = docs.next() {
@@ -176,7 +186,12 @@ impl Docs {
             let upgraded = c.upgraded.get(id);
             let need = reader.read(&key, at, next, |raw| {
                 let doc = upgraded.map_or(raw, |d| d);
-                for (index, entries) in c.indexes.iter().zip(&mut entries) {
+                for ((index, entries), name) in c.indexes.iter().zip(&mut entries).zip(&names) {
+                    if index.unique
+                        && let Some(value) = json::field(doc, &index.field)
+                    {
+                        hashes.push(filter::hash(&[name.as_bytes(), value]));
+                    }
                     match query::value(doc, &index.field, &c.defaults) {
                         Ok(value) => entries.push([&value[..], id].concat().into()),
                         Err(need) => return Some(need),
@@ -200,7 +215,19 @@ impl Docs {
                 });
             }
         }
+        self.keep(hashes);
         Ok(Built::Done)
+    }
+
+    fn keep(&self, mut hashes: Vec<u32>) {
+        let mut all = self.hashes.lock().unwrap_or_else(PoisonError::into_inner);
+        all.append(&mut hashes);
+    }
+
+    /// Which names `build` came across, for `filter.ts`, and how many more fit in.
+    pub fn take_filter(&self) -> (Vec<u32>, usize) {
+        let mut all = self.hashes.lock().unwrap_or_else(PoisonError::into_inner);
+        filter::fill(&std::mem::take(&mut *all))
     }
 
     /// The first document with this value in an indexed field.

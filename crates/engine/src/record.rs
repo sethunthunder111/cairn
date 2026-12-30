@@ -1,0 +1,137 @@
+//! The bytes on disk. Everything is little-endian.
+//!
+//! A record is a 24-byte header, then the key, then the value:
+//!
+//! | bytes | field      | meaning                                             |
+//! |-------|------------|-----------------------------------------------------|
+//! | 0..4  | crc32      | of every byte after this field                      |
+//! | 4..8  | value len  |                                                     |
+//! | 8..16 | lsn        | number of the batch, one higher for each batch      |
+//! | 16..20| unsynced   | batches before this one not yet known to be on disk |
+//! | 20..22| key len    |                                                     |
+//! | 22    | op         | 1 put, 2 delete                                     |
+//! | 23    | flags      | bit 0: last record of its batch                     |
+//!
+//! `unsynced` is what lets recovery tell a save that was cut short from damage
+//! to a save that was already confirmed: a good record at batch L proves that
+//! every batch up to `L - 1 - unsynced` had reached the disk.
+
+use crate::crc32::crc32;
+
+pub const HEADER: usize = 24;
+pub const MAX_KEY: usize = u16::MAX as usize;
+pub const MAX_VALUE: usize = 1 << 30;
+
+pub const PUT: u8 = 1;
+pub const DELETE: u8 = 2;
+const LAST: u8 = 1;
+
+pub const SEGMENT_HEADER: usize = 32;
+pub const FORMAT_VERSION: u32 = 1;
+const MAGIC: &[u8; 8] = b"SCREELOG";
+
+pub struct Record<'a> {
+    pub lsn: u64,
+    pub unsynced: u32,
+    pub delete: bool,
+    pub last: bool,
+    pub key: &'a [u8],
+    pub value: &'a [u8],
+}
+
+impl Record<'_> {
+    pub fn len(&self) -> usize {
+        HEADER + self.key.len() + self.value.len()
+    }
+
+    /// Every batch up to this one was on disk before this record was written.
+    pub fn synced_to(&self) -> u64 {
+        self.lsn - 1 - self.unsynced as u64
+    }
+}
+
+pub fn encode(out: &mut Vec<u8>, r: &Record) {
+    debug_assert!(r.key.len() <= MAX_KEY && r.value.len() <= MAX_VALUE);
+    let start = out.len();
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&(r.value.len() as u32).to_le_bytes());
+    out.extend_from_slice(&r.lsn.to_le_bytes());
+    out.extend_from_slice(&r.unsynced.to_le_bytes());
+    out.extend_from_slice(&(r.key.len() as u16).to_le_bytes());
+    out.push(if r.delete { DELETE } else { PUT });
+    out.push(if r.last { LAST } else { 0 });
+    out.extend_from_slice(r.key);
+    out.extend_from_slice(r.value);
+    let crc = crc32(&out[start + 4..]);
+    out[start..start + 4].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// The record at the start of `buf`, or `None` if there isn't a whole, undamaged one.
+pub fn decode(buf: &[u8]) -> Option<Record<'_>> {
+    let h: &[u8; HEADER] = buf.first_chunk()?;
+    let value_len = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as usize;
+    let lsn = u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]);
+    let unsynced = u32::from_le_bytes([h[16], h[17], h[18], h[19]]);
+    let key_len = u16::from_le_bytes([h[20], h[21]]) as usize;
+    let (op, flags) = (h[22], h[23]);
+    // Cheap checks first: recovery calls this at every offset of a damaged tail.
+    if !matches!(op, PUT | DELETE)
+        || flags & !LAST != 0
+        || value_len > MAX_VALUE
+        || (op == DELETE && value_len != 0)
+        || lsn == 0
+        || unsynced as u64 > lsn - 1
+    {
+        return None;
+    }
+    let end = HEADER + key_len + value_len;
+    let body = buf.get(4..end)?;
+    if crc32(body) != u32::from_le_bytes([h[0], h[1], h[2], h[3]]) {
+        return None;
+    }
+    Some(Record {
+        lsn,
+        unsynced,
+        delete: op == DELETE,
+        last: flags & LAST != 0,
+        key: &buf[HEADER..HEADER + key_len],
+        value: &buf[HEADER + key_len..end],
+    })
+}
+
+/// The first bytes of a segment file.
+///
+/// `SCREELOG` | version u32 | segment id u32 | first lsn u64 | reserved u32 | crc32 u32
+pub fn encode_segment_header(id: u32, first_lsn: u64) -> [u8; SEGMENT_HEADER] {
+    let mut h = [0u8; SEGMENT_HEADER];
+    h[..8].copy_from_slice(MAGIC);
+    h[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    h[12..16].copy_from_slice(&id.to_le_bytes());
+    h[16..24].copy_from_slice(&first_lsn.to_le_bytes());
+    let crc = crc32(&h[..28]);
+    h[28..].copy_from_slice(&crc.to_le_bytes());
+    h
+}
+
+pub enum HeaderError {
+    Damaged,
+    Version(u32),
+}
+
+/// Returns the segment's id and the number of its first batch.
+pub fn decode_segment_header(buf: &[u8]) -> Result<(u32, u64), HeaderError> {
+    let h: &[u8; SEGMENT_HEADER] = buf.first_chunk().ok_or(HeaderError::Damaged)?;
+    let u32_at = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]);
+    if &h[..8] != MAGIC {
+        return Err(HeaderError::Damaged);
+    }
+    // Before the checksum, because a later version may lay the rest out differently.
+    if u32_at(8) != FORMAT_VERSION {
+        return Err(HeaderError::Version(u32_at(8)));
+    }
+    if crc32(&h[..28]) != u32_at(28) {
+        return Err(HeaderError::Damaged);
+    }
+    let first = u32_at(16) as u64 | (u32_at(20) as u64) << 32;
+    Ok((u32_at(12), first))
+}

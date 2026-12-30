@@ -1,0 +1,10 @@
+[package]
+name = "scree-engine"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+description = "Storage engine: an append-only log with one writer and checksummed records"
+
+# No dependencies on purpose. Ask before adding one (see CLAUDE.md).
+[dependencies]

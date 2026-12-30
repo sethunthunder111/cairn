@@ -1,14 +1,14 @@
-# Cairn
+# scree
 
-Cairn is an embedded document database for Node and Bun with a Rust core. You get the simple "just a file next to my app" feel of a JSON database without its usual failures: no freeze while saving, no reading the whole file on startup, no silently lost writes.
+scree is an embedded document database for Node and Bun with a Rust core. You get the simple "just a file next to my app" feel of a JSON database without its usual failures: no freeze while saving, no reading the whole file on startup, no silently lost writes.
 
 ## Status
 
-Idea stage. There is no code yet. This is a fresh start based on **jsondb-high** ([sethunthunder111/jsondb-high](https://github.com/sethunthunder111/jsondb-high)). It was fast (about 90k ops/sec in memory) and had a good API, and its own `LIMITATIONS.md` named the problems Cairn is designed to fix.
+The storage engine works (`crates/engine`): saving, reading and recovery. There is no compaction, index, query or JavaScript API yet, so it isn't ready to use. For now it reads the whole log when it opens. This is a fresh start based on **jsondb-high** ([sethunthunder111/jsondb-high](https://github.com/sethunthunder111/jsondb-high)). It was fast (about 90k ops/sec in memory) and had a good API, and its own `LIMITATIONS.md` named the problems scree is designed to fix.
 
-## Problems Cairn fixes
+## Problems scree fixes
 
-| jsondb-high problem | Cairn's answer |
+| jsondb-high problem | scree's answer |
 |---|---|
 | Every save serialises the whole dataset, blocking the event loop for seconds | Append-only log segments. A write only appends its own record. |
 | Startup parses one giant JSON file | Segment files plus a compact index. Startup reads the index, not all the data. |
@@ -33,16 +33,26 @@ Idea stage. There is no code yet. This is a fresh start based on **jsondb-high**
 ## Usage (planned)
 
 ```ts
-import { Cairn } from "cairn";
+import { scree, collection } from "scree";
 
-const db = await Cairn.open("data", { durability: "batch" });
-const users = db.collection("users", { schema: UserSchema, indexes: ["email"] });
+const db = await scree("./data", {
+  users: collection(User, { unique: ["email"], index: ["age"] }), // User is a Zod schema
+});
 
-await users.insert({ id: "1", name: "Alice", email: "alice@example.com" });
-await users.find({ age: { $gte: 18 } }).sort("name").limit(20);
+await db.users.insert({ name: "Alice", email: "alice@example.com", age: 30 });
+await db.users.find({ age: { $gte: 18 } }).sort("name").limit(20);
 ```
 
 ## Stack
 
 - Rust core through NAPI-RS, with prebuilt binaries so users don't need Rust installed
 - TypeScript API, Bun for development
+
+## Development
+
+```sh
+cargo test --release
+SCREE_KILLS=1000 cargo test --release --test kill   # a longer crash test
+```
+
+The crash test kills a process while it saves, opens what is left, and checks that every confirmed save is there and whole. Another set of tests makes the damage a power cut can leave: the log cut at every byte, every byte flipped, and disk sectors that never arrived. No test has cut the power of a real machine yet.

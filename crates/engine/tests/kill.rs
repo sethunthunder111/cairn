@@ -209,7 +209,12 @@ fn kill_loop(mode: &str) {
     let mut found = vec![0; THREADS as usize];
     let mut torn = 0;
     let mut halfway = 0;
-    for _ in 0..kills {
+    let churns = mode.ends_with("churn");
+    let mut n = 0;
+    // On a slow disk it can take a while until a clean-up is cut off.
+    while n < kills || (churns && halfway == 0 && n < kills * 20) {
+        let longest = 120_000 * (1 + n / kills) as usize;
+        n += 1;
         let mut child = Command::new(env::current_exe().unwrap())
             .args(["child", "--exact", "--ignored", "--nocapture"])
             .env("SCREE_KILL_DIR", dir.path())
@@ -235,7 +240,7 @@ fn kill_loop(mode: &str) {
             }
             (confirmed, lines)
         });
-        let until = Instant::now() + Duration::from_micros(rng.below(120_000) as u64);
+        let until = Instant::now() + Duration::from_micros(rng.below(longest) as u64);
         thread::sleep(until - Instant::now());
         child.kill().unwrap();
         child.wait().unwrap();
@@ -247,9 +252,9 @@ fn kill_loop(mode: &str) {
     }
     let saves: u64 = found.iter().sum();
     println!(
-        "{mode}: {kills} kills, {saves} saves, {torn} unfinished tails trimmed, {halfway} clean-ups cut off"
+        "{mode}: {n} kills, {saves} saves, {torn} unfinished tails trimmed, {halfway} clean-ups cut off"
     );
-    if mode.ends_with("churn") {
+    if churns {
         assert!(
             halfway > 0,
             "no clean-up was cut off, so that wasn't tested"

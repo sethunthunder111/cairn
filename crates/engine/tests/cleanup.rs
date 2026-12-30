@@ -9,15 +9,19 @@ use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     thread,
+    time::Duration,
 };
 
 use common::{Dir, Rng};
-use scree_engine::{Engine, Error, Options, WriteBatch};
+use scree_engine::{Durability, Engine, Error, Options, WriteBatch};
 
 type State = BTreeMap<String, String>;
 
+/// Nothing here cuts the power, so the saves needn't wait for the disk. That takes
+/// a quarter of an hour on a slow one.
 fn options() -> Options {
     Options {
+        durability: Durability::Relaxed(Duration::from_secs(60)),
         segment_bytes: 4096,
         clean_up: false,
         ..Options::default()

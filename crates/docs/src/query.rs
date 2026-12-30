@@ -3,7 +3,12 @@
 //! What to look at is decided at one moment, in memory. Then the documents are read
 //! as they were at that moment, while saves go on.
 
-use std::{collections::HashMap, ops::Bound, sync::Arc};
+use std::{
+    collections::HashMap,
+    ops::Bound,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use scree_engine::{Location, Result};
 
@@ -52,6 +57,13 @@ pub struct Found {
 
 const PAGE_BYTES: usize = 64 << 10;
 const PAGE_DOCS: usize = 200;
+
+// What `find_now` may do, because everything else in the app waits for it: look at
+// so many documents, of so many bytes, and start no other read after this time. The
+// last one is for a slow disk, where a single read can take longer than all that.
+const NOW_DOCS: usize = 100;
+const NOW_BYTES: usize = 128 << 10;
+const NOW_TIME: Duration = Duration::from_micros(500);
 
 type Defaults = HashMap<Bytes, Vec<u8>>;
 
@@ -192,12 +204,35 @@ fn overlap(a: &[Range], b: &[Range]) -> Vec<Range> {
 impl Docs {
     /// `Err(Need)` asks for a default. Set it and ask again.
     pub fn find(&self, q: &Query) -> Result<std::result::Result<Found, Need>> {
+        self.search(q, None)
+            .map(|found| found.expect("it may take as long as it needs"))
+    }
+
+    /// Like [`find`](Self::find) if that is certain to be quick, and otherwise `None`.
+    /// It never waits for a save or for another search.
+    pub fn find_now(&self, q: &Query) -> Result<Option<std::result::Result<Found, Need>>> {
+        self.search(q, Some(Instant::now()))
+    }
+
+    /// With a time it started, it gives up as soon as it may become slow.
+    fn search(
+        &self,
+        q: &Query,
+        started: Option<Instant>,
+    ) -> Result<Option<std::result::Result<Found, Need>>> {
         let rules: Vec<Rule> = q.conditions.iter().map(Rule::new).collect();
         let down = q.sort.as_ref().is_some_and(|(_, down)| *down);
         let limit = q.limit.unwrap_or(usize::MAX);
         let mut found = Found::default();
 
-        let (prefix, defaults, walk, mut candidates) = self.engine.at_one_moment(|| {
+        let most = if started.is_some() {
+            NOW_DOCS
+        } else {
+            usize::MAX
+        };
+        let mut too_many = false;
+
+        let look = || {
             let state = self.state();
             let c = &state[q.collection];
             let candidate = |id: &[u8], at| Candidate {
@@ -208,7 +243,10 @@ impl Docs {
             let walk = Walk::plan(c, &rules, q);
             let candidates: Vec<Candidate> = match &walk {
                 Some(w) if w.exact && q.count => {
-                    found.count = w.ids(c, down).take(limit).count();
+                    // Counting an entry is far quicker than reading a document.
+                    let most = most.saturating_mul(20);
+                    found.count = w.ids(c, down).take(limit).take(most).count();
+                    too_many = found.count == most;
                     vec![]
                 }
                 Some(w) => {
@@ -218,14 +256,23 @@ impl Docs {
                         usize::MAX
                     };
                     let mut key = c.prefix.clone();
-                    w.ids(c, down)
+                    let found: Vec<_> = w
+                        .ids(c, down)
                         .take(enough)
+                        .take(most)
                         .filter_map(|id| {
                             key.truncate(c.prefix.len());
                             key.extend_from_slice(id);
                             Some(candidate(id, self.engine.locate(&key)?))
                         })
-                        .collect()
+                        .collect();
+                    let bytes: usize = found.iter().map(|c| c.at.value_len()).sum();
+                    too_many = found.len() == most || started.is_some() && bytes > NOW_BYTES;
+                    found
+                }
+                None if started.is_some() => {
+                    too_many = true;
+                    vec![]
                 }
                 None => {
                     let all = self.engine.scan(&c.prefix);
@@ -240,17 +287,35 @@ impl Docs {
                 }
             };
             (c.prefix.clone(), c.defaults.clone(), walk, candidates)
-        });
+        };
+        let ((prefix, defaults, walk, mut candidates), files) = if started.is_some() {
+            match self.engine.at_this_moment(look) {
+                Some(found) => found,
+                None => return Ok(None),
+            }
+        } else {
+            self.engine.at_one_moment(look)
+        };
+        if too_many {
+            return Ok(None);
+        }
+        let late = || started.is_some_and(|t| t.elapsed() > NOW_TIME);
         found.index = walk.as_ref().map(|w| w.index);
 
         let mut key = prefix.clone();
-        let mut read = |c: &Candidate, f: &mut dyn FnMut(&[u8])| {
+        let mut reader = files.reader();
+        let mut read = |c: &Candidate, next: Option<&Candidate>, f: &mut dyn FnMut(&[u8])| {
             key.truncate(prefix.len());
             key.extend_from_slice(&c.id);
-            self.engine
-                .read_at(&key, c.at, |raw| f(c.upgraded.as_deref().unwrap_or(raw)))
+            reader.read(&key, c.at, next.map(|n| n.at), |raw| {
+                f(c.upgraded.as_deref().unwrap_or(raw))
+            })
         };
+        let exact = walk.as_ref().is_some_and(|w| w.exact);
         let passes = |doc: &[u8]| -> std::result::Result<bool, Need> {
+            if exact {
+                return Ok(true);
+            }
             for r in &rules {
                 if !r.holds(&value(doc, &r.field, &defaults)?) {
                     return Ok(false);
@@ -264,9 +329,13 @@ impl Docs {
             // All of them have to be seen before the first is known.
             candidates.sort_unstable_by_key(|c| c.at); // The disk likes this order.
             let mut kept: Vec<(Vec<u8>, Candidate)> = vec![];
-            for c in candidates {
+            let mut candidates = candidates.into_iter().peekable();
+            while let Some(c) = candidates.next() {
+                if late() {
+                    return Ok(None);
+                }
                 let mut sorts_by = Ok(None);
-                read(&c, &mut |doc| {
+                read(&c, candidates.peek(), &mut |doc| {
                     sorts_by = passes(doc).and_then(|yes| {
                         yes.then(|| value(doc, field.as_bytes(), &defaults))
                             .transpose()
@@ -279,28 +348,37 @@ impl Docs {
                         kept.push((by, c));
                     }
                     Ok(None) => {}
-                    Err(need) => return Ok(Err(need)),
+                    Err(need) => return Ok(Some(Err(need))),
                 }
             }
             kept.sort_unstable_by(|(a, _), (b, _)| if down { b.cmp(a) } else { a.cmp(b) });
             let mut pages = Pages::default();
-            for (_, c) in kept.iter().take(limit) {
-                read(c, &mut |doc| pages.add(doc))?;
+            kept.truncate(limit);
+            for (i, (_, c)) in kept.iter().enumerate() {
+                if late() {
+                    return Ok(None);
+                }
+                read(c, kept.get(i + 1).map(|(_, c)| c), &mut |doc| {
+                    pages.add(doc)
+                })?;
             }
             (found.pages, found.count) = pages.finish();
-            return Ok(Ok(found));
+            return Ok(Some(Ok(found)));
         }
 
         if !ordered {
             candidates.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         }
         let mut pages = Pages::default();
-        for c in &candidates {
+        for (i, c) in candidates.iter().enumerate() {
             if pages.count == limit {
                 break;
             }
+            if late() {
+                return Ok(None);
+            }
             let mut need = None;
-            read(c, &mut |doc| match passes(doc) {
+            read(c, candidates.get(i + 1), &mut |doc| match passes(doc) {
                 Ok(true) if q.count => pages.count += 1,
                 Ok(true) => pages.add(doc),
                 Ok(false) => {}
@@ -308,13 +386,13 @@ impl Docs {
             })?;
             found.read += 1;
             if let Some(need) = need {
-                return Ok(Err(need));
+                return Ok(Some(Err(need)));
             }
         }
         let (pages, count) = pages.finish();
         found.pages = pages;
         found.count += count;
-        Ok(Ok(found))
+        Ok(Some(Ok(found)))
     }
 
     /// Whether one document, as it is now, passes.

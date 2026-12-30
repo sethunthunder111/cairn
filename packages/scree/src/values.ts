@@ -6,7 +6,7 @@ import type { Schema } from "./types";
 export type Fields = { [field: string]: unknown };
 
 /** What the schema makes of it. Throws `invalid` with the first field that is wrong. */
-export function check(schema: Schema, doc: unknown, collection: string, what: string): Fields {
+export function check(schema: Schema, doc: unknown, collection: string, what: () => string): Fields {
   const result = schema["~standard"].validate(doc);
   if (result instanceof Promise) {
     throw new ScreeError("invalid", `the schema of ${collection} needs to wait for something, which scree can't do`);
@@ -15,7 +15,7 @@ export function check(schema: Schema, doc: unknown, collection: string, what: st
   if (issue === undefined) return (result as { value: Fields }).value;
   const path = issue.path?.map((p) => String(typeof p === "object" ? p.key : p));
   const field = path?.join(".") || undefined;
-  throw new ScreeError("invalid", `${what} doesn't fit its schema: ${field ? `${field}: ` : ""}${issue.message}`, {
+  throw new ScreeError("invalid", `${what()} doesn't fit its schema: ${field ? `${field}: ` : ""}${issue.message}`, {
     collection,
     field,
   });

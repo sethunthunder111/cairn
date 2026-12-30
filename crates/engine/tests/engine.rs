@@ -60,7 +60,7 @@ fn every_durability_mode_survives_a_reopen() {
         db.sync().unwrap();
         drop(db);
         let db = Engine::open(dir.path(), options).unwrap();
-        assert!(db.report().segments > 3);
+        assert!(db.report().files > 3);
         for i in 0..500 {
             assert_eq!(
                 db.get(format!("k{i}")).unwrap().unwrap(),
@@ -192,10 +192,10 @@ fn an_index_kept_by_the_caller_is_never_out_of_step() {
         for _ in 0..2 {
             s.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
-                    let (n, at) =
+                    let ((n, at), files) =
                         db.at_one_moment(|| (*index.lock().unwrap(), db.locate("n").unwrap()));
                     thread::yield_now(); // Newer saves don't change what `at` points to.
-                    let value = db.read_at("n", at, <[u8]>::to_vec).unwrap();
+                    let value = files.read("n", at, <[u8]>::to_vec).unwrap();
                     assert_eq!(value, n.to_string().as_bytes());
                 }
             });

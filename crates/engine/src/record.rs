@@ -30,6 +30,9 @@ pub const SEGMENT_HEADER: usize = 32;
 pub const FORMAT_VERSION: u32 = 1;
 const MAGIC: &[u8; 8] = b"SCREELOG";
 
+pub const PACK_HEADER: usize = 64;
+const PACK_MAGIC: &[u8; 8] = b"SCREEPAK";
+
 pub struct Record<'a> {
     pub lsn: u64,
     pub unsynced: u32,
@@ -92,6 +95,11 @@ pub fn trusted(record: &[u8]) -> (&[u8], Option<u32>) {
         &record[HEADER..HEADER + key],
         (record[22] == PUT).then_some(value),
     )
+}
+
+/// The number of a record this process just made.
+pub fn lsn(record: &[u8]) -> u64 {
+    record[8..16].iter().rfold(0, |n, &b| n << 8 | b as u64)
 }
 
 /// The record at the start of `buf`, or `None` if there isn't a whole, undamaged one.
@@ -162,4 +170,60 @@ pub fn decode_segment_header(buf: &[u8]) -> Result<(u32, u64), HeaderError> {
     }
     let first = u32_at(16) as u64 | (u32_at(20) as u64) << 32;
     Ok((u32_at(12), first))
+}
+
+/// What a pack says about itself. The records in it are as they were in the
+/// segments, in the same order, but `last` and `unsynced` mean nothing anymore.
+pub struct Pack {
+    /// The segments it stands for, both included.
+    pub ids: (u32, u32),
+    /// The first and last save of those segments, whether or not they are in it.
+    pub first_lsn: u64,
+    pub last_lsn: u64,
+    /// See `DataFile::clean_to`.
+    pub clean_to: u64,
+    /// The length of the records. A pack is whole when it gets its name, so there
+    /// is never less.
+    pub bytes: u64,
+}
+
+/// `SCREEPAK` | version u32 | first id u32 | last id u32 | reserved u32 | first lsn u64 |
+/// last lsn u64 | clean to u64 | bytes u64 | reserved u32 | crc32c u32
+pub fn encode_pack_header(p: &Pack) -> [u8; PACK_HEADER] {
+    let mut h = [0u8; PACK_HEADER];
+    h[..8].copy_from_slice(PACK_MAGIC);
+    h[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    h[12..16].copy_from_slice(&p.ids.0.to_le_bytes());
+    h[16..20].copy_from_slice(&p.ids.1.to_le_bytes());
+    for (i, n) in [p.first_lsn, p.last_lsn, p.clean_to, p.bytes]
+        .into_iter()
+        .enumerate()
+    {
+        h[24 + 8 * i..32 + 8 * i].copy_from_slice(&n.to_le_bytes());
+    }
+    let crc = crc32(&h[..60]);
+    h[60..].copy_from_slice(&crc.to_le_bytes());
+    h
+}
+
+pub fn decode_pack_header(buf: &[u8]) -> Result<Pack, HeaderError> {
+    let h: &[u8; PACK_HEADER] = buf.first_chunk().ok_or(HeaderError::Damaged)?;
+    let u32_at = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]);
+    let u64_at = |i: usize| u32_at(i) as u64 | (u32_at(i + 4) as u64) << 32;
+    if &h[..8] != PACK_MAGIC {
+        return Err(HeaderError::Damaged);
+    }
+    if u32_at(8) != FORMAT_VERSION {
+        return Err(HeaderError::Version(u32_at(8)));
+    }
+    if crc32(&h[..60]) != u32_at(60) {
+        return Err(HeaderError::Damaged);
+    }
+    Ok(Pack {
+        ids: (u32_at(12), u32_at(16)),
+        first_lsn: u64_at(24),
+        last_lsn: u64_at(32),
+        clean_to: u64_at(40),
+        bytes: u64_at(48),
+    })
 }

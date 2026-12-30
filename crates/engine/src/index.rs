@@ -11,12 +11,19 @@ use std::{
 
 const SHARDS: usize = 64;
 
-/// Where a record is. The order is the order in which they were saved.
+/// Where a record is. In this order, records of one file are next to each other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Location {
-    pub(crate) segment: u32,
+    /// Its number in the table of files, not the number of a segment.
+    pub(crate) file: u32,
     pub(crate) offset: u32,
     pub(crate) value_len: u32,
+}
+
+impl Location {
+    pub fn value_len(&self) -> usize {
+        self.value_len as usize
+    }
 }
 
 type Shard = HashMap<Key, Location, Seed>;
@@ -121,11 +128,26 @@ impl Index {
             .collect()
     }
 
-    /// Applies one batch so that no reader sees half of it.
-    pub fn apply(&self, changes: &[Change]) {
+    /// Points the key to the same record in another file, if it still is at `from`.
+    pub fn swap(&self, key: &[u8], from: Location, to: Location) -> bool {
+        match self.write(self.shard_of(key)).get_mut(key) {
+            Some(at) if *at == from => {
+                *at = to;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Applies one batch so that no reader sees half of it. Calls `replaced` with
+    /// each key that was there before.
+    pub fn apply(&self, changes: &[Change], mut replaced: impl FnMut(&[u8], Location)) {
         // Most batches are one change, and need one lock.
         if let [change] = changes {
-            set(&mut self.write(self.shard_of(change.0)), change);
+            let old = set(&mut self.write(self.shard_of(change.0)), change);
+            if let Some(old) = old {
+                replaced(change.0, old);
+            }
             return;
         }
         let mut guards: [Option<RwLockWriteGuard<'_, Shard>>; SHARDS] = [const { None }; SHARDS];
@@ -134,21 +156,23 @@ impl Index {
             guards[s] = Some(self.write(s));
         }
         for (change, s) in changes.iter().zip(shards) {
-            if let Some(shard) = guards[s].as_mut() {
-                set(shard, change);
+            if let Some(shard) = guards[s].as_mut()
+                && let Some(old) = set(shard, change)
+            {
+                replaced(change.0, old);
             }
         }
     }
 
     /// Like `apply` for one change, while nobody else can see the index yet.
-    pub fn load(&mut self, change: &Change) {
+    pub fn load(&mut self, change: &Change) -> Option<Location> {
         let s = self.shard_of(change.0);
         set(
             self.shards[s]
                 .get_mut()
                 .unwrap_or_else(PoisonError::into_inner),
             change,
-        );
+        )
     }
 
     pub fn scan(&self, prefix: &[u8]) -> Vec<(Box<[u8]>, Location)> {
@@ -169,17 +193,14 @@ impl Index {
     }
 }
 
-fn set(shard: &mut Shard, (key, at): &Change) {
+/// Returns where the key was.
+fn set(shard: &mut Shard, (key, at): &Change) -> Option<Location> {
     match at {
         Some(at) => match shard.get_mut(*key) {
-            Some(old) => *old = *at,
-            None => {
-                shard.insert((*key).into(), *at);
-            }
+            Some(old) => Some(std::mem::replace(old, *at)),
+            None => shard.insert((*key).into(), *at),
         },
-        None => {
-            shard.remove(*key);
-        }
+        None => shard.remove(*key),
     }
 }
 
@@ -288,17 +309,17 @@ mod tests {
             .skip(1) // Both are empty.
             .collect();
         let at = |i: usize| Location {
-            segment: 1,
+            file: 1,
             offset: i as u32,
             value_len: 0,
         };
         for (i, k) in keys.iter().enumerate() {
-            index.apply(&[(k, Some(at(i)))]);
+            index.apply(&[(k, Some(at(i)))], |_, _| panic!("it is new"));
         }
         assert_eq!(index.len(), keys.len());
         for (i, k) in keys.iter().enumerate() {
             assert_eq!(index.get(k).unwrap().offset, i as u32);
-            index.apply(&[(k, None)]);
+            index.apply(&[(k, None)], |_, old| assert_eq!(old, at(i)));
             assert!(index.get(k).is_none());
         }
         assert_eq!(index.len(), 0);

@@ -8,8 +8,8 @@ use napi::{
     threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
 };
 use napi_derive::napi;
-use scree_docs::{Built, Bytes, Change, Condition, Docs, Query, Test};
-use scree_engine::{Durability, Engine, Location, Options, WriteBatch};
+use scree_docs::{Built, Change, Condition, Docs, Found, List, Need, Query, Test};
+use scree_engine::{Durability, Engine, Options, WriteBatch};
 
 /// Called on the JavaScript thread once for each `submit`, in order. Weak, so
 /// that an open database doesn't keep the process running; `store.ts` does that
@@ -102,7 +102,7 @@ plain_result!(String, Problem, FoundDocs, Listed);
 
 /// The documents of a collection, by key and place on disk. JavaScript only holds it.
 #[napi]
-pub struct Listed(Arc<Vec<(Bytes, Location)>>);
+pub struct Listed(Arc<List>);
 
 /// Opening reads the whole log.
 #[napi(ts_return_type = "Promise<number>")]
@@ -194,7 +194,7 @@ pub fn read_list(db: u32, list: &Listed, from: u32, count: u32) -> Result<AsyncT
     Ok(work(move || {
         let from = (from as usize).min(list.len());
         let to = (from + count as usize).min(list.len());
-        docs.read_list(&list[from..to]).map_err(error)
+        docs.read_list(&list, from..to).map_err(error)
     }))
 }
 
@@ -283,39 +283,61 @@ pub struct FoundDocs {
     pub read: u32,
 }
 
-#[napi(ts_return_type = "Promise<FoundDocs>")]
-pub fn find(db: u32, query: QueryOf) -> Result<AsyncTask<Work<FoundDocs>>> {
-    let docs = docs(db)?;
-    let query = Query {
-        collection: query.collection as usize,
-        conditions: query
-            .conditions
-            .into_iter()
-            .map(condition)
-            .collect::<Result<_>>()?,
-        sort: query.sort.map(|field| (field, query.down)),
-        limit: query.limit.map(|n| n as usize),
-        count: query.count,
-    };
-    Ok(work(move || {
-        Ok(match docs.find(&query).map_err(error)? {
-            Ok(found) => FoundDocs {
+impl TryFrom<QueryOf> for Query {
+    type Error = Error;
+
+    fn try_from(q: QueryOf) -> Result<Self> {
+        Ok(Self {
+            collection: q.collection as usize,
+            conditions: q
+                .conditions
+                .into_iter()
+                .map(condition)
+                .collect::<Result<_>>()?,
+            sort: q.sort.map(|field| (field, q.down)),
+            limit: q.limit.map(|n| n as usize),
+            count: q.count,
+        })
+    }
+}
+
+impl From<std::result::Result<Found, Need>> for FoundDocs {
+    fn from(found: std::result::Result<Found, Need>) -> Self {
+        match found {
+            Ok(found) => Self {
                 problem: None,
                 pages: found.pages,
                 count: found.count as u32,
                 index: found.index.map(|i| i as u32),
                 read: found.read as u32,
             },
-            Err(need) => FoundDocs {
+            Err(need) => Self {
                 problem: Some(Problem {
                     field: Some(need.field),
                     sample: Some(need.sample),
                     ids: None,
                 }),
-                ..FoundDocs::default()
+                ..Self::default()
             },
-        })
-    }))
+        }
+    }
+}
+
+#[napi(ts_return_type = "Promise<FoundDocs>")]
+pub fn find(db: u32, query: QueryOf) -> Result<AsyncTask<Work<FoundDocs>>> {
+    let (docs, query) = (docs(db)?, Query::try_from(query)?);
+    Ok(work(move || Ok(docs.find(&query).map_err(error)?.into())))
+}
+
+/// The answer at once, or nothing if `find` should work it out on another thread.
+/// Going there and back takes longer than reading a few documents.
+#[napi]
+pub fn find_now(db: u32, query: QueryOf) -> Result<Option<FoundDocs>> {
+    let query = query.try_into()?;
+    with(db, |open| {
+        let found = open.docs.find_now(&query).map_err(error)?;
+        Ok(found.map(FoundDocs::from))
+    })
 }
 
 /// Whether one document passes all of the conditions.

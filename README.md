@@ -4,7 +4,7 @@ scree is an embedded document database for Node and Bun with a Rust core. You ge
 
 ## Status
 
-The storage engine works (`crates/engine`), and so do typed collections on top of it (`packages/scree`): saving, reading, searching, indexes and watching for changes. It isn't on npm yet, and there is no compaction, so the files only grow. It reads the whole log when it opens. This is a fresh start based on **jsondb-high** ([sethunthunder111/jsondb-high](https://github.com/sethunthunder111/jsondb-high)). It was fast (about 90k ops/sec in memory) and had a good API, and its own `LIMITATIONS.md` named the problems scree is designed to fix.
+The storage engine works (`crates/engine`), and so do typed collections on top of it (`packages/scree`): saving, reading, searching, indexes and watching for changes. Files that are mostly replaced or deleted documents are rewritten in the background. It isn't on npm yet. It reads the whole log when it opens. This is a fresh start based on **jsondb-high** ([sethunthunder111/jsondb-high](https://github.com/sethunthunder111/jsondb-high)). It was fast (about 90k ops/sec in memory) and had a good API, and its own `LIMITATIONS.md` named the problems scree is designed to fix.
 
 ## Problems scree fixes
 

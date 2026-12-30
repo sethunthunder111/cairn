@@ -13,8 +13,10 @@
 //! ```
 
 mod batch;
+mod cleanup;
 mod crc32;
 mod error;
+mod files;
 mod index;
 mod record;
 mod recovery;
@@ -26,7 +28,7 @@ use std::{
     path::Path,
     sync::{
         Arc, PoisonError, RwLock,
-        atomic::AtomicBool,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         mpsc::{Sender, channel},
     },
     thread::{self, JoinHandle},
@@ -37,9 +39,12 @@ pub use batch::WriteBatch;
 pub use error::{Error, Result};
 pub use recovery::Report;
 
+use cleanup::{Cleaner, Request};
+use files::{DataFile, Sizes, Table};
+pub use files::{Files, Reader};
 use index::Index;
 pub use index::Location;
-use record::HEADER;
+use record::SEGMENT_HEADER;
 use writer::{Message, Save, Writer};
 
 /// When a save counts as done.
@@ -71,6 +76,9 @@ pub struct Options {
     pub recovery: Recovery,
     /// How large a segment file gets. The first three are smaller: 1, 4 and 16 MiB.
     pub segment_bytes: u64,
+    /// Rewrite files that are mostly records nobody can read anymore, on a thread of
+    /// its own. Without it, only [`Engine::clean_up`] does that.
+    pub clean_up: bool,
 }
 
 impl Default for Options {
@@ -79,34 +87,62 @@ impl Default for Options {
             durability: Durability::Batch,
             recovery: Recovery::Strict,
             segment_bytes: 64 << 20,
+            clean_up: true,
         }
     }
 }
 
 struct Shared {
     index: Index,
-    segments: RwLock<Vec<Arc<File>>>,
+    files: RwLock<Files>,
     /// Held by the writer while a group of saves becomes visible, and by `at_one_moment`.
     moment: RwLock<()>,
+    /// The last save that is visible.
+    lsn: AtomicU64,
 }
 
 impl Shared {
-    fn add_segment(&self, f: Arc<File>) {
-        self.segments
-            .write()
+    fn files(&self) -> Files {
+        self.files
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(f);
+            .clone()
     }
 
-    fn file(&self, segment: u32) -> Arc<File> {
-        self.segments.read().unwrap_or_else(PoisonError::into_inner)[segment as usize - 1].clone()
+    fn file(&self, number: u32) -> Option<Arc<DataFile>> {
+        let files = self.files.read().unwrap_or_else(PoisonError::into_inner);
+        files.0.get(number as usize)?.clone()
     }
+
+    fn change_files<R>(&self, f: impl FnOnce(&mut Table) -> R) -> R {
+        let mut files = self.files.write().unwrap_or_else(PoisonError::into_inner);
+        f(Arc::make_mut(&mut files.0))
+    }
+
+    /// Returns the file's number.
+    fn add_file(&self, f: Arc<DataFile>) -> u32 {
+        self.change_files(|table| {
+            table.push(Some(f));
+            table.len() as u32 - 1
+        })
+    }
+}
+
+/// What the files hold, in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub files: usize,
+    /// All records.
+    pub total: u64,
+    /// The records that a read can ask for.
+    pub live: u64,
 }
 
 pub struct Engine {
     shared: Arc<Shared>,
     tx: Option<Sender<Message>>,
     writer: Option<JoinHandle<()>>,
+    cleaner: Option<(Sender<Request>, Arc<AtomicBool>, JoinHandle<()>)>,
     report: Report,
     _lock: File,
 }
@@ -140,38 +176,65 @@ impl Engine {
         if found.files.is_empty() {
             let bytes = segment::target(1, options.segment_bytes);
             let zeros = segment::prepare(dir, 1, bytes, &AtomicBool::new(false))?;
-            found.files.push(segment::start(dir, 1, 1, zeros)?);
+            found.files.push(DataFile {
+                file: segment::start(dir, 1, 1, zeros)?,
+                path: segment::path(dir, 1),
+                ids: (1, 1),
+                first_lsn: 1,
+                start: SEGMENT_HEADER as u64,
+                clean_to: 0,
+                sizes: Sizes::default(),
+            });
             found.file_len = bytes;
         }
-        let files: Vec<Arc<File>> = found.files.into_iter().map(Arc::new).collect();
-        let (file, segment) = (files[files.len() - 1].clone(), files.len() as u32);
+        let files: Vec<Arc<DataFile>> = found.files.into_iter().map(Arc::new).collect();
+        let file = files[files.len() - 1].clone();
         let shared = Arc::new(Shared {
             index: found.index,
-            segments: RwLock::new(files),
+            files: RwLock::new(Files(Arc::new(files.into_iter().map(Some).collect()))),
             moment: RwLock::new(()),
+            lsn: AtomicU64::new(found.lsn),
         });
+        let (tx, rx) = channel();
+        let (ask, asked) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cleaner = Cleaner {
+            dir: dir.into(),
+            shared: shared.clone(),
+            writer: tx.clone(),
+            stop: stop.clone(),
+            segment_bytes: options.segment_bytes,
+        };
         let writer = Writer {
             dir: dir.into(),
             shared: shared.clone(),
             durability,
             segment_bytes: options.segment_bytes,
+            number: shared.files().0.len() as u32 - 1,
+            segment: file.ids.0,
             file,
-            segment,
             end: found.end,
             file_len: found.file_len,
             lsn: found.lsn,
             synced: found.lsn,
             stopped: None,
             next: None,
+            cleaner: options.clean_up.then(|| ask.clone()),
         };
-        let (tx, rx) = channel();
         let writer = thread::Builder::new()
             .name("scree-writer".into())
             .spawn(move || writer.run(rx))?;
+        let cleaner = thread::Builder::new()
+            .name("scree-cleaner".into())
+            .spawn(move || cleaner.run(asked))?;
+        if options.clean_up {
+            ask.send(None).ok(); // The last process may have left some work.
+        }
         Ok(Self {
             shared,
             tx: Some(tx),
             writer: Some(writer),
+            cleaner: Some((ask, stop, cleaner)),
             report: found.report,
             _lock: lock,
         })
@@ -228,10 +291,16 @@ impl Engine {
 
     /// Runs `f` while no save becomes visible, so everything it looks up belongs
     /// together. Saves wait for it, so it must only do quick work in memory.
-    /// What it found can be read afterwards with [`read_at`](Self::read_at).
-    pub fn at_one_moment<R>(&self, f: impl FnOnce() -> R) -> R {
+    /// The files that come with it are for reading what it found.
+    pub fn at_one_moment<R>(&self, f: impl FnOnce() -> R) -> (R, Files) {
         let _moment = self.shared.moment.read();
-        f()
+        (f(), self.shared.files())
+    }
+
+    /// Like [`at_one_moment`](Self::at_one_moment), or `None` if it would have to wait.
+    pub fn at_this_moment<R>(&self, f: impl FnOnce() -> R) -> Option<(R, Files)> {
+        let _moment = self.shared.moment.try_read().ok()?;
+        Some((f(), self.shared.files()))
     }
 
     /// Where the key's value is on disk. A later save doesn't change what is there.
@@ -244,14 +313,25 @@ impl Engine {
         self.shared.index.scan(prefix)
     }
 
-    /// Hands `f` the value that [`locate`](Self::locate) or [`scan`](Self::scan) found.
-    pub fn read_at<R>(
-        &self,
-        key: impl AsRef<[u8]>,
-        at: Location,
-        f: impl FnOnce(&[u8]) -> R,
-    ) -> Result<R> {
-        self.read(key.as_ref(), at, f)
+    /// Rewrites files that are mostly records nobody can read anymore, until there
+    /// is nothing left to gain. That also happens by itself (see [`Options`]).
+    pub fn clean_up(&self) -> Result<()> {
+        let (tx, rx) = channel();
+        if let Some((ask, ..)) = &self.cleaner {
+            ask.send(Some(tx)).ok();
+        }
+        rx.recv().unwrap_or(Err(Error::Closed))
+    }
+
+    pub fn usage(&self) -> Usage {
+        let files = self.shared.files();
+        let mut usage = Usage::default();
+        for f in files.0.iter().flatten() {
+            usage.files += 1;
+            usage.total += f.sizes.total.load(Relaxed);
+            usage.live += f.sizes.live.load(Relaxed);
+        }
+        usage
     }
 
     /// Flushes everything saved so far. Only useful with [`Durability::Relaxed`].
@@ -287,19 +367,21 @@ impl Engine {
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<Option<R>> {
         let key = key.as_ref();
-        self.shared
-            .index
-            .get(key)
-            .map(|at| self.read(key, at, f))
-            .transpose()
+        while let Some(at) = self.shared.index.get(key) {
+            if let Some(file) = self.shared.file(at.file) {
+                return file.read(key, at, f).map(Some);
+            }
+            // A clean-up moved the record in between, so look again.
+        }
+        Ok(None)
     }
 
     /// Reads several keys as they were at one moment.
     pub fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
-        let found = self.shared.index.get_many(keys);
+        let (found, files) = self.at_one_moment(|| self.shared.index.get_many(keys));
         keys.iter()
             .zip(found)
-            .map(|(k, at)| at.map(|at| self.read(k, at, <[u8]>::to_vec)).transpose())
+            .map(|(k, at)| at.map(|at| files.read(k, at, <[u8]>::to_vec)).transpose())
             .collect()
     }
 
@@ -315,33 +397,17 @@ impl Engine {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
-    fn read<R>(&self, key: &[u8], at: Location, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
-        let len = HEADER + key.len() + at.value_len as usize;
-        let mut small = [0; 1024];
-        let mut large = vec![];
-        let buf = match small.get_mut(..len) {
-            Some(b) => b,
-            None => {
-                large.resize(len, 0);
-                &mut large[..]
-            }
-        };
-        segment::read_at(&self.shared.file(at.segment), buf, at.offset as u64)?;
-        match record::decode(buf) {
-            Some(r) if r.key == key && !r.delete => Ok(f(r.value)),
-            _ => Err(Error::Corrupt {
-                file: format!("{:010}.log", at.segment).into(),
-                offset: at.offset as u64,
-                reason: "the record changed after it was saved",
-            }),
-        }
-    }
 }
 
 /// Finishes the saves already queued, flushes and lets go of the folder.
 impl Drop for Engine {
     fn drop(&mut self) {
+        // The cleaner first, because it asks the writer for things.
+        if let Some((ask, stop, thread)) = self.cleaner.take() {
+            stop.store(true, Relaxed);
+            ask.send(None).ok(); // Wakes it.
+            thread.join().ok();
+        }
         self.tx.take();
         if let Some(w) = self.writer.take() {
             w.join().ok();

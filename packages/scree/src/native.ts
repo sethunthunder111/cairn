@@ -7,6 +7,16 @@ export type Db = number;
 export type Condition = { field: string; test: string; values: string[] };
 export type Problem = { field?: string; sample?: string; ids?: string[] };
 
+type Query = {
+  collection: number;
+  conditions: Condition[];
+  sort?: string;
+  down: boolean;
+  limit?: number;
+  count: boolean;
+};
+type Found = { problem?: Problem; pages: string[]; count: number; index?: number; read: number };
+
 export const native = createRequire(import.meta.url)("../scree.node") as {
   open(path: string, durability: string, done: (error?: string | null) => void): Promise<Db>;
   close(db: Db): void;
@@ -23,17 +33,9 @@ export const native = createRequire(import.meta.url)("../scree.node") as {
   build(db: Db, collection: number): Promise<Problem>;
   first(db: Db, collection: number, index: number, value: string): string | null;
   matches(doc: string, conditions: Condition[]): boolean;
-  find(
-    db: Db,
-    query: {
-      collection: number;
-      conditions: Condition[];
-      sort?: string;
-      down: boolean;
-      limit?: number;
-      count: boolean;
-    },
-  ): Promise<{ problem?: Problem; pages: string[]; count: number; index?: number; read: number }>;
+  find(db: Db, query: Query): Promise<Found>;
+  /** Nothing if that isn't certain to be quick. */
+  findNow(db: Db, query: Query): Found | null;
 };
 
 /**

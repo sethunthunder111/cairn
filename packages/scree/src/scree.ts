@@ -150,7 +150,7 @@ class Info {
     const { upgrade } = this.options;
     const id = (old as Fields).id as string;
     try {
-      const doc = check(this.schema, upgrade ? upgrade(old) : old, this.name, `${this.name} ${id}`);
+      const doc = check(this.schema, upgrade ? upgrade(old) : old, this.name, () => `${this.name} ${id}`);
       if (doc.id !== id) throw new ScreeError("invalid", `reading ${this.name} ${id} changed its id`);
       return doc;
     } catch (e) {
@@ -175,13 +175,12 @@ class Info {
   }
 
   /** The document that is on disk. */
-  read(id: string): Fields | undefined {
-    return this.store.getDoc(this.key(id), this.fix as (old: unknown) => unknown) as Fields | undefined;
+  read(key: string): Fields | undefined {
+    return this.store.getDoc(key, this.fix as (old: unknown) => unknown) as Fields | undefined;
   }
 
   checked(doc: Fields): Fields {
-    const out = copy(check(this.schema, doc, this.name, `a document for ${this.name}`));
-    this.key(out.id);
+    const out = copy(check(this.schema, doc, this.name, () => `a document for ${this.name}`));
     // A schema can turn a value into something that it won't take back, and then
     // the document could be saved but never read. Trying that each time would cost
     // more than the check itself, so only if a value changed its type, or once.
@@ -204,35 +203,54 @@ class Info {
 
 const json = (value: unknown) => JSON.stringify(copy(value));
 
-type Step = { info: Info; id: string; if?: Condition[] } & (
+type Step = { info: Info; key: string; id: string; if?: Condition[] } & (
   | { do: "insert" | "put"; doc: Fields }
   | { do: "update"; patch: Fields }
   | { do: "delete" }
 );
 
 /** A document that a save touches. */
-type Touched = { info: Info; id: string; before: Fields | undefined; now: Fields | undefined };
+type Touched = {
+  info: Info;
+  key: string;
+  id: string;
+  before: Fields | undefined;
+  now: Fields | undefined;
+  /** The indexed values of `before` and `now` as JSON, in the order of the indexes. */
+  old: string[];
+  next: string[];
+};
 
 class Busy {
   constructor(readonly group: Group) {}
 }
 
-class Saver {
-  /**
-   * What saves that aren't confirmed yet have made of documents (by key) and of
-   * unique values (by `uniqueKey`, to the id that has it).
-   */
-  #pending = new Map<string, { group: Group; value: unknown }>();
+/** What a group that isn't confirmed yet has made. */
+type Made = {
+  group: Group;
+  /** Documents by key, and by `uniqueKey` the id that has the value now, or `null`. */
+  values: Map<string, unknown>;
+  touched: Touched[];
+};
 
-  constructor(readonly store: Store) {}
+class Saver {
+  #unconfirmed: Made[] = [];
+
+  constructor(readonly store: Store) {
+    store.answered = (group, saved) => {
+      if (this.#unconfirmed[0]?.group !== group) return;
+      const { touched } = this.#unconfirmed.shift()!;
+      if (saved) for (const t of touched) if (t.info.watchers.size > 0) tell(t);
+    };
+  }
 
   /** Does all of the steps or none, and returns the documents they touched. */
-  async save(steps: Step[]): Promise<Map<string, Touched>> {
+  async save(steps: Step[]): Promise<Touched[]> {
     for (;;) {
       try {
         const touched = this.#work(steps);
         const group = this.#queue(touched);
-        await group?.done.promise;
+        if (group) await group.done.promise;
         return touched;
       } catch (e) {
         if (!(e instanceof Busy)) throw e;
@@ -242,59 +260,69 @@ class Saver {
   }
 
   /** What an unconfirmed save made of it. Throws `Busy` if that can't be built on. */
-  #ahead(key: string): { value: unknown } | undefined {
-    const ahead = this.#pending.get(key);
-    // What goes to the disk together with us succeeds or fails together with us.
-    if (ahead !== undefined && ahead.group !== this.store.next) throw new Busy(ahead.group);
-    return ahead;
+  #ahead(name: string): Made | undefined {
+    for (const made of this.#unconfirmed) {
+      if (!made.values.has(name)) continue;
+      // What goes to the disk together with us succeeds or fails together with us.
+      if (made.group === this.store.next) return made;
+      throw new Busy(made.group);
+    }
   }
 
-  #work(steps: Step[]): Map<string, Touched> {
-    const touched = new Map<string, Touched>();
+  #work(steps: Step[]): Touched[] {
+    const touched: Touched[] = [];
+    // Most saves are one step, and need no table.
+    const byKey = steps.length > 1 ? new Map<string, Touched>() : undefined;
     for (const step of steps) {
-      const { info, id } = step;
-      const key = info.key(id);
-      let t = touched.get(key);
+      const { info, id, key } = step;
+      let t = byKey?.get(key);
       if (t === undefined) {
         const ahead = this.#ahead(key);
-        const before = (ahead ? ahead.value : info.read(id)) as Fields | undefined;
-        t = { info, id, before, now: before };
-        touched.set(key, t);
+        const before = (ahead ? ahead.values.get(key) : info.read(key)) as Fields | undefined;
+        t = { info, key, id, before, now: before, old: [], next: [] };
+        touched.push(t);
+        byKey?.set(key, t);
       }
-      const about = { collection: info.name, id };
       if (step.do === "update" && t.now === undefined) {
-        throw new ScreeError("not_found", `there is no ${info.name} ${id}`, about);
+        throw new ScreeError("not_found", `there is no ${info.name} ${id}`, { collection: info.name, id });
       }
       if (step.if && !native.matches(JSON.stringify(t.now), step.if)) {
-        throw new ScreeError("conflict", `${info.name} ${id} doesn't pass the if`, about);
+        throw new ScreeError("conflict", `${info.name} ${id} doesn't pass the if`, { collection: info.name, id });
       }
       if (step.do === "insert" && t.now !== undefined) {
-        throw new ScreeError("unique", `there already is a ${info.name} ${id}`, { ...about, field: "id" });
+        const about = { collection: info.name, id, field: "id" };
+        throw new ScreeError("unique", `there already is a ${info.name} ${id}`, about);
       }
       if (step.do === "delete") t.now = undefined;
       else if (step.do === "update") t.now = info.checked(patched(t.now!, step.patch));
       else t.now = step.doc;
     }
-    this.#checkUnique(touched);
+    for (const t of touched) {
+      for (const { field } of t.info.indexes) {
+        if (t.before) t.old.push(indexed(t.before[field]));
+        if (t.now) t.next.push(indexed(t.now[field]));
+      }
+    }
+    this.#checkUnique(touched, byKey);
     return touched;
   }
 
-  #checkUnique(touched: Map<string, Touched>) {
-    const taken = new Set<string>();
-    for (const { info, id, before, now } of touched.values()) {
-      for (const [i, { field, unique }] of info.indexes.entries()) {
-        const value = now?.[field];
-        if (!unique || value === undefined || value === null) continue;
-        const text = JSON.stringify(value);
-        const key = uniqueKey(info, i, text);
-        const twice = taken.has(key);
-        taken.add(key);
-        if (!twice && before !== undefined && JSON.stringify(before[field]) === text) continue;
-        const ahead = this.#ahead(key);
-        const owner = ahead ? (ahead.value as string | null) : native.first(info.store.db, info.number, i, text);
+  #checkUnique(touched: Touched[], byKey: Map<string, Touched> | undefined) {
+    const taken = byKey && new Set<string>();
+    for (const { info, id, old, next } of touched) {
+      for (let i = 0; i < next.length; i++) {
+        const text = next[i]!;
+        const { field, unique } = info.indexes[i]!;
+        if (!unique || text === "" || text === "null") continue;
+        const name = uniqueKey(info, i, text);
+        const twice = taken?.has(name);
+        taken?.add(name);
+        if (!twice && old[i] === text) continue;
+        const ahead = this.#ahead(name);
+        const owner = ahead ? (ahead.values.get(name) as string | null) : native.first(info.store.db, info.number, i, text);
         // The owner may be giving it up in this same save.
-        const leaving = owner !== null && touched.get(info.prefix + owner);
-        const free = owner === null || owner === id || (leaving && JSON.stringify(leaving.now?.[field]) !== text);
+        const leaving = owner !== null && byKey?.get(info.prefix + owner);
+        const free = owner === null || owner === id || (leaving && leaving.next[i] !== text);
         if (twice || !free) {
           const about = { collection: info.name, field, id };
           throw new ScreeError("unique", `another document in ${info.name} has this ${field}`, about);
@@ -303,38 +331,47 @@ class Saver {
     }
   }
 
-  #queue(touched: Map<string, Touched>): Group | undefined {
+  #queue(touched: Touched[]): Group | undefined {
     const changes: [string, string | undefined][] = [];
-    const values = new Map<string, unknown>();
+    const freed: string[] = [];
+    const names: string[] = [];
+    const values: unknown[] = [];
     let indexes = "";
-    for (const [key, { info, id, before, now }] of touched) {
+    for (const { info, key, id, before, now, old, next } of touched) {
       if (now === before) continue;
       changes.push([key, now && JSON.stringify(now)]);
-      values.set(key, now);
+      names.push(key);
+      values.push(now);
       if (info.options.upgrade) indexes += `~${info.number}\x1f${id}\x1e`;
-      for (const [i, { field, unique }] of info.indexes.entries()) {
-        const old = before && indexed(before[field]);
-        const next = now && indexed(now[field]);
-        if (old === next) continue;
+      for (let i = 0; i < info.indexes.length; i++) {
+        const [was, is] = [old[i], next[i]];
+        if (was === is) continue;
+        const { unique } = info.indexes[i]!;
         const at = `${info.number}\x1f${i}\x1f${id}\x1f`;
-        if (old !== undefined) {
-          indexes += `-${at}${old}\x1e`;
-          const freed = uniqueKey(info, i, old);
-          if (unique && !values.has(freed)) values.set(freed, null);
+        if (was !== undefined) {
+          indexes += `-${at}${was}\x1e`;
+          if (unique) freed.push(uniqueKey(info, i, was));
         }
-        if (next !== undefined) {
-          indexes += `+${at}${next}\x1e`;
-          if (unique) values.set(uniqueKey(info, i, next), id);
+        if (is !== undefined) {
+          indexes += `+${at}${is}\x1e`;
+          if (unique) {
+            names.push(uniqueKey(info, i, is));
+            values.push(id);
+          }
         }
       }
     }
     if (changes.length === 0) return;
     const group = this.store.add(changes, indexes);
-    for (const [key, value] of values) this.#pending.set(key, { group, value });
-    group.after.push((saved) => {
-      for (const key of values.keys()) this.#pending.delete(key);
-      if (saved) for (const t of touched.values()) if (t.now !== t.before && t.info.watchers.size > 0) tell(t);
-    });
+    let made = this.#unconfirmed.at(-1);
+    if (made?.group !== group) {
+      made = { group, values: new Map(), touched: [] };
+      this.#unconfirmed.push(made);
+    }
+    // First, because another document in this save may have taken the value.
+    for (const name of freed) made.values.set(name, null);
+    for (let i = 0; i < names.length; i++) made.values.set(names[i]!, values[i]);
+    for (const t of touched) if (t.now !== t.before) made.touched.push(t);
     return group;
   }
 }
@@ -358,27 +395,27 @@ function tell({ info, id, before, now }: Touched) {
 const steps = {
   insert(info: Info, doc: Fields): Step {
     const made = info.checked({ ...doc, id: doc.id ?? newId() });
-    return { info, id: made.id as string, do: "insert", doc: made };
+    return { info, key: info.key(made.id), id: made.id as string, do: "insert", doc: made };
   },
   put(info: Info, doc: Fields): Step {
     const made = info.checked(doc);
-    return { info, id: made.id as string, do: "put", doc: made };
+    return { info, key: info.key(made.id), id: made.id as string, do: "put", doc: made };
   },
   update(info: Info, id: string, patch: Fields, options?: { if?: Fields }): Step {
-    return { info, id, do: "update", patch, if: options?.if && conditions(info, options.if) };
+    return { info, key: info.key(id), id, do: "update", patch, if: options?.if && conditions(info, options.if) };
   },
   delete(info: Info, id: string): Step {
-    return { info, id, do: "delete" };
+    return { info, key: info.key(id), id, do: "delete" };
   },
 };
 
 function calls(saver: Saver, info: Info): Collection<any, any> {
   const { store } = info;
-  const one = async (step: Step) => (await saver.save([step])).get(info.key(step.id))!;
+  const one = async (step: Step) => (await saver.save([step]))[0]!;
   const saved = async (step: Step) => (await one(step)).now as Doc<any>;
   return {
     async get(by: string | Fields) {
-      if (typeof by === "string") return info.read(by);
+      if (typeof by === "string") return info.read(info.key(by));
       const [[field, value] = [], ...more] = Object.entries(by);
       const i = info.indexes.findIndex((x) => x.field === field && x.unique);
       if (i < 0 || more.length > 0 || value === undefined || value === null) {
@@ -387,13 +424,13 @@ function calls(saver: Saver, info: Info): Collection<any, any> {
           field,
         });
       }
-      const id = await store.read(async () => native.first(store.db, info.number, i, json(value)));
-      return id === null ? undefined : info.read(id);
+      const id = store.now(() => native.first(store.db, info.number, i, json(value)));
+      return id === null ? undefined : info.read(info.key(id));
     },
     async getMany(ids) {
       const docs: (Fields | undefined)[] = [];
       for (const id of ids) {
-        docs.push(info.read(id));
+        docs.push(info.read(info.key(id)));
         if (docs.length % SOME === 0) await pause();
       }
       return docs;
@@ -405,8 +442,8 @@ function calls(saver: Saver, info: Info): Collection<any, any> {
         all.push(steps.insert(info, doc));
         if (all.length % SOME === 0) await pause();
       }
-      const touched = await saver.save(all);
-      return all.map((s) => touched.get(info.key(s.id))!.now as Doc<any>);
+      // Each is another document, or it would have failed.
+      return (await saver.save(all)).map((t) => t.now as Doc<any>);
     },
     put: async (doc) => saved(steps.put(info, doc)),
     update: async (id, patch, options) => saved(steps.update(info, id, patch, options)),
@@ -518,17 +555,16 @@ class Search implements Query<any> {
 
   async #run(count: boolean) {
     const { store, number } = this.#info;
+    const query = {
+      collection: number,
+      conditions: this.#conditions,
+      sort: this.#sort === undefined ? undefined : inJson(this.#sort),
+      down: this.#down,
+      limit: this.#limit,
+      count,
+    };
     for (;;) {
-      const found = await store.read(async () =>
-        native.find(store.db, {
-          collection: number,
-          conditions: this.#conditions,
-          sort: this.#sort === undefined ? undefined : inJson(this.#sort),
-          down: this.#down,
-          limit: this.#limit,
-          count,
-        }),
-      );
+      const found = store.now(() => native.findNow(store.db, query)) ?? (await store.read(() => native.find(store.db, query)));
       if (!found.problem) return found;
       this.#info.learn(found.problem);
     }

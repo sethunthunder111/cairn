@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -307,7 +307,10 @@ test("searches find what a plain loop finds", async () => {
       await db.close();
       db = await start();
     }
+    const { findNow } = native;
     for (let i = 0; i < 150; i++) {
+      // Small searches have a quick way and the way that large ones take.
+      native.findNow = i % 2 ? findNow : () => null;
       const where: any = {};
       if (random(3) > 0) where.x = someTest();
       if (random(3) === 0) where.y = someTest();
@@ -328,6 +331,7 @@ test("searches find what a plain loop finds", async () => {
       expect(await query.count()).toBe(expected.length);
       expect(await query.first()).toEqual(expected[0] as never);
     }
+    native.findNow = findNow;
   }
   await db.close();
 });
@@ -350,6 +354,7 @@ test("a search sees one moment, while saves go on", async () => {
     Array.from({ length: count }, (_, i) => ({ id: `p${i}`, email: `u${i}@example.com`, name: "x", coins: 100 })),
   );
   let going = true;
+  const { findNow } = native;
   const pay = async (n: number) => {
     for (let i = n; going; i += 7) {
       const [a, b] = [`p${i % count}`, `p${(i * 3 + 1) % count}`];
@@ -362,13 +367,29 @@ test("a search sees one moment, while saves go on", async () => {
   };
   const payers = Array.from({ length: 10 }, (_, i) => pay(i));
   for (let i = 0; i < 200; i++) {
+    native.findNow = i % 4 > 1 ? findNow : () => null;
     const found = await (i % 2 ? db.players.find() : db.players.find({ coins: { $gt: -1e9 } }).sort("coins"));
     expect(found).toHaveLength(count);
     expect(found.reduce((sum, p) => sum + p.coins, 0)).toBe(count * 100);
   }
+  native.findNow = findNow;
   going = false;
   await Promise.all(payers);
 });
+
+test("the files stop growing when documents are only replaced", async () => {
+  const name = "x".repeat(2000);
+  const size = () => readdirSync(dir).reduce((sum, f) => sum + statSync(join(dir, f)).size, 0);
+  for (let i = 0; i < 12_000; i += 200) {
+    const docs = Array.from({ length: 200 }, (_, n) => ({ id: `p${n}`, email: `u${n}@example.com`, name, coins: i }));
+    await Promise.all(docs.map((d) => db.players.put(d)));
+  }
+  // 24 MB went in, and 0.4 MB of it is still there.
+  for (let i = 0; i < 100 && size() > 21e6; i++) await Bun.sleep(50);
+  await reopen();
+  expect(size()).toBeLessThan(21e6);
+  expect(await db.players.find({ coins: 11_800 }).count()).toBe(200);
+}, 20_000);
 
 test("old documents get new fields, new names and new indexes", async () => {
   const path = join(dir, "old");

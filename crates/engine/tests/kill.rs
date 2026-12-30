@@ -6,7 +6,8 @@
 mod common;
 
 use std::{
-    env,
+    collections::BTreeMap,
+    env, fs,
     io::{BufRead, BufReader, Write},
     path::Path,
     process::{Command, Stdio},
@@ -28,6 +29,37 @@ fn value(t: u64, n: u64, part: &str) -> Vec<u8> {
     v
 }
 
+const SLOTS: u64 = 40;
+
+/// Save `n` of thread `t` in the clean-up test: almost everything is replaced or
+/// deleted soon, and a few values stay for long.
+fn churn(t: u64, n: u64) -> WriteBatch {
+    let mut b = WriteBatch::new();
+    b.put(format!("{t}/s{}", n % SLOTS), value(t, n, "s"));
+    b.delete(format!("{t}/s{}", (n * 7 + 3) % SLOTS));
+    if n.is_multiple_of(50) {
+        b.put(format!("{t}/k{}", n / 50 % 100), value(t, n, "k"));
+    }
+    b.put(format!("{t}/last"), n.to_string());
+    b
+}
+
+/// What thread `t` has after save `n`.
+fn after_churn(t: u64, n: u64) -> BTreeMap<String, Vec<u8>> {
+    let mut all = BTreeMap::new();
+    for n in n.saturating_sub(50 * 100 + 50) + 1..=n {
+        all.insert(format!("{t}/s{}", n % SLOTS), value(t, n, "s"));
+        all.remove(&format!("{t}/s{}", (n * 7 + 3) % SLOTS));
+        if n.is_multiple_of(50) {
+            all.insert(format!("{t}/k{}", n / 50 % 100), value(t, n, "k"));
+        }
+    }
+    if n > 0 {
+        all.insert(format!("{t}/last"), n.to_string().into());
+    }
+    all
+}
+
 /// Save `n` of thread `t`: two new keys, one overwritten, one from earlier deleted.
 fn save(t: u64, n: u64) -> WriteBatch {
     let mut b = WriteBatch::new();
@@ -47,19 +79,20 @@ fn last(db: &Engine, t: u64) -> u64 {
     }
 }
 
-fn options(durability: Durability) -> Options {
+fn options(mode: &str) -> Options {
     Options {
-        durability,
-        segment_bytes: 256 << 10,
+        durability: match mode {
+            "strict" => Durability::Strict,
+            "relaxed" | "relaxed churn" => Durability::Relaxed(Duration::from_millis(20)),
+            _ => Durability::Batch,
+        },
+        // Small ones, so that there is always something to clean up.
+        segment_bytes: if mode.ends_with("churn") {
+            16 << 10
+        } else {
+            256 << 10
+        },
         ..trim()
-    }
-}
-
-fn durability(name: &str) -> Durability {
-    match name {
-        "strict" => Durability::Strict,
-        "relaxed" => Durability::Relaxed(Duration::from_millis(20)),
-        _ => Durability::Batch,
     }
 }
 
@@ -70,8 +103,9 @@ fn child() {
     let Ok(dir) = env::var("SCREE_KILL_DIR") else {
         return;
     };
-    let mode = durability(&env::var("SCREE_KILL_MODE").unwrap());
-    let db = Engine::open(dir, options(mode)).unwrap();
+    let mode = env::var("SCREE_KILL_MODE").unwrap();
+    let save = if mode.ends_with("churn") { churn } else { save };
+    let db = Engine::open(dir, options(&mode)).unwrap();
     thread::scope(|s| {
         for t in 0..THREADS {
             let db = &db;
@@ -88,7 +122,38 @@ fn child() {
     });
 }
 
-fn check(dir: &Path, mode: Durability, confirmed: &[u64], started: &[u64]) -> (Vec<u64>, u64) {
+fn check_churn(dir: &Path, mode: &str, confirmed: &[u64]) -> (Vec<u64>, u64) {
+    // Without cleaning, so that what is checked is what the crash left.
+    let db = Engine::open(
+        dir,
+        Options {
+            clean_up: false,
+            ..options(mode)
+        },
+    )
+    .unwrap();
+    let mut found = vec![];
+    let mut expected = BTreeMap::new();
+    for t in 0..THREADS {
+        let l = last(&db, t);
+        let c = confirmed[t as usize];
+        assert!(l >= c, "thread {t}: save {c} was confirmed, found {l}");
+        expected.append(&mut after_churn(t, l));
+        found.push(l);
+    }
+    for (key, value) in &expected {
+        assert_eq!(db.get(key).unwrap().as_ref(), Some(value), "{key}");
+    }
+    assert_eq!(db.len(), expected.len(), "a deleted key came back");
+    let live: usize = expected.iter().map(|(k, v)| 24 + k.len() + v.len()).sum();
+    assert_eq!(db.usage().live, live as u64);
+    (found, db.report().trimmed_bytes)
+}
+
+fn check(dir: &Path, mode: &str, confirmed: &[u64], started: &[u64]) -> (Vec<u64>, u64) {
+    if mode.ends_with("churn") {
+        return check_churn(dir, mode, confirmed);
+    }
     let db = Engine::open(dir, options(mode)).unwrap();
     let mut found = vec![];
     let mut keys = 0;
@@ -115,6 +180,23 @@ fn check(dir: &Path, mode: Durability, confirmed: &[u64], started: &[u64]) -> (V
     (found, db.report().trimmed_bytes)
 }
 
+/// Whether there is a pack without its final name, or one next to files it stands for.
+fn halfway_through_a_clean_up(dir: &Path) -> bool {
+    let names = fs::read_dir(dir).unwrap();
+    let names: Vec<_> = names
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n != "LOCK")
+        .collect();
+    let covered = |pack: &String| {
+        let ids = pack.strip_suffix(".pack").and_then(|p| p.split_once('-'));
+        ids.is_some_and(|(first, last)| {
+            let inside = |n: &&String| *n != pack && n[..10] >= *first && n[..10] <= *last;
+            names.iter().any(|n| inside(&n) && !n.ends_with(".trimmed"))
+        })
+    };
+    names.iter().any(|n| n.ends_with(".pack.new") || covered(n))
+}
+
 fn kill_loop(mode: &str) {
     let kills: u32 = env::var("SCREE_KILLS").map_or(25, |v| v.parse().unwrap());
     let seed = SystemTime::now()
@@ -126,6 +208,7 @@ fn kill_loop(mode: &str) {
     let dir = Dir::new();
     let mut found = vec![0; THREADS as usize];
     let mut torn = 0;
+    let mut halfway = 0;
     for _ in 0..kills {
         let mut child = Command::new(env::current_exe().unwrap())
             .args(["child", "--exact", "--ignored", "--nocapture"])
@@ -157,12 +240,21 @@ fn kill_loop(mode: &str) {
         child.kill().unwrap();
         child.wait().unwrap();
         let (confirmed, _) = reader.join().unwrap();
-        let (now, trimmed) = check(dir.path(), durability(mode), &confirmed, &found);
+        halfway += halfway_through_a_clean_up(dir.path()) as u32;
+        let (now, trimmed) = check(dir.path(), mode, &confirmed, &found);
         torn += (trimmed > 0) as u32;
         found = now;
     }
     let saves: u64 = found.iter().sum();
-    println!("{mode}: {kills} kills, {saves} saves, {torn} unfinished tails trimmed");
+    println!(
+        "{mode}: {kills} kills, {saves} saves, {torn} unfinished tails trimmed, {halfway} clean-ups cut off"
+    );
+    if mode.ends_with("churn") {
+        assert!(
+            halfway > 0,
+            "no clean-up was cut off, so that wasn't tested"
+        );
+    }
     assert!(saves > 0, "nothing was saved, so nothing was tested");
 }
 
@@ -179,4 +271,14 @@ fn killed_while_saving_one_flush_each() {
 #[test]
 fn killed_with_flushes_on_a_timer() {
     kill_loop("relaxed");
+}
+
+#[test]
+fn killed_while_cleaning_up() {
+    kill_loop("churn");
+}
+
+#[test]
+fn killed_while_cleaning_up_with_flushes_on_a_timer() {
+    kill_loop("relaxed churn");
 }

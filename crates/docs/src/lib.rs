@@ -13,14 +13,30 @@ mod query;
 
 use std::{
     collections::{BTreeSet, HashMap},
-    ops::Bound,
+    ops::{Bound, Range},
     sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 pub use query::{Condition, Found, Query, Test};
-use scree_engine::{Engine, Location, Result, WriteBatch};
+use scree_engine::{Engine, Files, Location, Result, WriteBatch};
 
-pub type Bytes = Box<[u8]>;
+type Bytes = Box<[u8]>;
+
+/// Documents of one moment.
+pub struct List {
+    docs: Vec<(Bytes, Location)>,
+    files: Files,
+}
+
+impl List {
+    pub fn len(&self) -> usize {
+        self.docs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
+}
 
 pub struct Docs {
     pub engine: Engine,
@@ -121,40 +137,44 @@ impl Docs {
         upgraded.insert(id.as_bytes().into(), doc.as_bytes().into());
     }
 
-    /// Where each of the collection's documents is, the one saved longest ago first.
-    pub fn oldest_first(&self, collection: usize) -> Vec<(Bytes, Location)> {
-        let mut all = self.engine.scan(&self.state()[collection].prefix);
-        all.sort_unstable_by_key(|&(_, at)| at);
-        all
+    /// The collection's documents as they are now, the one saved longest ago first.
+    pub fn oldest_first(&self, collection: usize) -> List {
+        let prefix = self.state()[collection].prefix.clone();
+        let (mut docs, files) = self.engine.at_one_moment(|| self.engine.scan(&prefix));
+        docs.sort_by_cached_key(|&(_, at)| files.age(at));
+        List { docs, files }
     }
 
     /// Some of these documents, as a JSON list of what is on disk.
-    pub fn read_list(&self, docs: &[(Bytes, Location)]) -> Result<String> {
-        let mut list = vec![b'['];
-        for (key, at) in docs {
-            if list.len() > 1 {
-                list.push(b',');
+    pub fn read_list(&self, list: &List, range: Range<usize>) -> Result<String> {
+        let files = &list.files;
+        let mut json = vec![b'['];
+        for (key, at) in &list.docs[range] {
+            if json.len() > 1 {
+                json.push(b',');
             }
-            self.engine
-                .read_at(key, *at, |doc| list.extend_from_slice(doc))?;
+            files.read(key, *at, |doc| json.extend_from_slice(doc))?;
         }
-        list.push(b']');
-        Ok(text(&list))
+        json.push(b']');
+        Ok(text(&json))
     }
 
     /// Fills the collection's indexes. Nothing may be saved meanwhile.
     pub fn build(&self, collection: usize) -> Result<Built> {
-        let docs = self.oldest_first(collection);
+        let List { docs, files } = self.oldest_first(collection);
         let mut state = self.state_mut();
         let c = &mut state[collection];
+        let mut reader = files.reader();
         if c.indexes.is_empty() {
             return Ok(Built::Done);
         }
         let mut entries: Vec<Vec<Bytes>> = c.indexes.iter().map(|_| vec![]).collect();
-        for (key, at) in docs {
+        let mut docs = docs.into_iter().peekable();
+        while let Some((key, at)) = docs.next() {
+            let next = docs.peek().map(|&(_, at)| at);
             let id = &key[c.prefix.len()..];
             let upgraded = c.upgraded.get(id);
-            let need = self.engine.read_at(&key, at, |raw| {
+            let need = reader.read(&key, at, next, |raw| {
                 let doc = upgraded.map_or(raw, |d| d);
                 for (index, entries) in c.indexes.iter().zip(&mut entries) {
                     match query::value(doc, &index.field, &c.defaults) {

@@ -13,8 +13,6 @@ export class Group {
   /** What the saves do to the indexes (see `submit` in Rust). */
   indexes = "";
   keys: string[] = [];
-  /** Runs when the outcome is known, before anyone who waits for `done`. */
-  after: ((saved: boolean) => void)[] = [];
   done = Promise.withResolvers<void>();
 }
 
@@ -28,6 +26,8 @@ export class Store {
   db: Db = -1;
   /** What is still collecting saves. It goes to the engine at the end of this turn. */
   next: Group | undefined;
+  /** Called when a group's outcome is known, before anyone who waits for it hears. */
+  answered: ((group: Group, saved: boolean) => void) | undefined;
   /** Groups handed to the engine. It answers them in order. */
   #sent: Group[] = [];
   /** Keeps the process running while a save isn't confirmed, and only then. */
@@ -58,7 +58,7 @@ export class Store {
     if (this.#sent.length === 0) this.#alive.unref();
     // Again, because someone may have read the old document while this was on its way.
     this.#forget(group);
-    for (const f of group.after) f(error == null);
+    this.answered?.(group, error == null);
     if (error == null) group.done.resolve();
     else group.done.reject(fromNative(error));
   }
@@ -121,8 +121,13 @@ export class Store {
   }
 
   get(key: string): string | undefined {
+    return this.now(() => native.get(this.db, key)) ?? undefined;
+  }
+
+  /** For a quick look on this thread. */
+  now<T>(look: () => T): T {
     try {
-      return native.get(this.db, key) ?? undefined;
+      return look();
     } catch (e) {
       throw fromNative(e);
     }

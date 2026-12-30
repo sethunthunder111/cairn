@@ -13,29 +13,66 @@ pub fn path(dir: &Path, id: u32) -> PathBuf {
     dir.join(format!("{id:010}.log"))
 }
 
-/// Segment ids in order. Removes files left by a creation that never finished.
-pub fn list(dir: &Path) -> io::Result<Vec<u32>> {
-    let mut ids = vec![];
-    for entry in fs::read_dir(dir)? {
-        let name = entry?.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if let Some(stem) = name.strip_suffix(".log.new") {
-            if is_id(stem) {
-                fs::remove_file(dir.join(name))?;
-            }
-        } else if let Some(stem) = name.strip_suffix(".log")
-            && is_id(stem)
-            && let Ok(id) = stem.parse()
-        {
-            ids.push(id);
-        }
-    }
-    ids.sort_unstable();
-    Ok(ids)
+pub fn pack_path(dir: &Path, (first, last): (u32, u32)) -> PathBuf {
+    dir.join(format!("{first:010}-{last:010}.pack"))
 }
 
-fn is_id(stem: &str) -> bool {
-    stem.len() == 10 && stem.bytes().all(|b| b.is_ascii_digit())
+/// The name a file has until it is whole.
+pub fn unfinished(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".new");
+    name.into()
+}
+
+/// The segments that each file stands for, in order. Of two that start with the
+/// same segment, the one that holds more comes first.
+pub fn list(dir: &Path) -> io::Result<Vec<Listed>> {
+    let mut files = vec![];
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some((ids, pack)) = entry.file_name().to_str().and_then(ids) {
+            files.push(Listed {
+                path: entry.path(),
+                ids,
+                pack,
+            });
+        }
+    }
+    files.sort_unstable_by_key(|f| (f.ids.0, std::cmp::Reverse(f.ids.1), !f.pack));
+    Ok(files)
+}
+
+pub struct Listed {
+    pub path: PathBuf,
+    pub ids: (u32, u32),
+    pub pack: bool,
+}
+
+/// Removes files left by a creation that never finished.
+pub fn remove_unfinished(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str()
+            && name.strip_suffix(".new").is_some_and(|n| ids(n).is_some())
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// The segments in a file with this name, and whether it is a pack.
+fn ids(name: &str) -> Option<((u32, u32), bool)> {
+    let id = |s: &str| {
+        let digits = s.len() == 10 && s.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| s.parse().ok()).flatten()
+    };
+    if let Some(stem) = name.strip_suffix(".log") {
+        let id = id(stem)?;
+        return Some(((id, id), false));
+    }
+    let (first, last) = name.strip_suffix(".pack")?.split_once('-')?;
+    Some(((id(first)?, id(last)?), true))
 }
 
 /// How large segment `id` gets. The first ones are small, so a small database
@@ -47,16 +84,12 @@ pub fn target(id: u32, max: u64) -> u64 {
 
 const FIRST: u64 = 1 << 20;
 
-fn new_path(dir: &Path, id: u32) -> PathBuf {
-    dir.join(format!("{id:010}.log.new"))
-}
-
 /// Makes a file full of zeros that `start` can turn into a segment.
 ///
 /// Flushing a save is about twice as fast when it overwrites bytes the file
 /// already has, because the disk's own records about the file don't change.
 pub fn prepare(dir: &Path, id: u32, bytes: u64, stop: &AtomicBool) -> io::Result<File> {
-    let path = new_path(dir, id);
+    let path = unfinished(&path(dir, id));
     let mut f = File::create(&path)?;
     let zeros = vec![0; 1 << 20];
     let mut left = bytes as usize;
@@ -80,7 +113,7 @@ pub fn start(dir: &Path, id: u32, first_lsn: u64, prepared: File) -> io::Result<
     prepared.sync_all()?;
     drop(prepared); // Windows can't rename an open file in every setup.
     let done = path(dir, id);
-    fs::rename(new_path(dir, id), &done)?;
+    fs::rename(unfinished(&done), &done)?;
     sync_dir(dir)?;
     open(&done)
 }

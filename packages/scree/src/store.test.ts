@@ -99,3 +99,29 @@ test("the process waits for a save, and then ends", async () => {
   expect(await new Response(p.stdout).text()).toBe("saved\n");
   expect(await p.exited).toBe(0);
 });
+
+test("a worker that is stopped lets go of its database", async () => {
+  const path = join(dir, "other");
+  const code = `
+    const { Store } = await import(${JSON.stringify(join(import.meta.dir, "store.ts"))});
+    globalThis.db = new Store(${JSON.stringify(path)});
+    await globalThis.db.save([["a", "1"]]);
+    postMessage("saved");
+    setInterval(() => {}, 1000);
+  `;
+  const worker = new Worker(URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
+  await new Promise((resolve, reject) => {
+    worker.onmessage = resolve;
+    worker.onerror = reject;
+  });
+  worker.terminate();
+  let again: Store | undefined;
+  for (let i = 0; i < 100 && again === undefined; i++) {
+    await Bun.sleep(20);
+    try {
+      again = new Store(path);
+    } catch {}
+  }
+  expect(again?.get("a")).toBe("1");
+  again?.close();
+});

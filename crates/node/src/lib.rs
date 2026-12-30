@@ -1,6 +1,6 @@
 //! What JavaScript calls. Kept small: `packages/scree` gives it its shape.
 
-use std::{cell::RefCell, sync::Arc, time::Duration};
+use std::{cell::RefCell, mem::ManuallyDrop, sync::Arc, time::Duration};
 
 use napi::{
     Env, JsString, Status,
@@ -24,11 +24,15 @@ thread_local! {
     /// JavaScript names a database by its place in here. A class would be the
     /// usual way, but unwrapping its object makes every read about 4% slower.
     /// Places aren't used again, so an old number can't reach a newer database.
-    static OPEN: RefCell<Vec<Option<Open>>> = const { RefCell::new(vec![]) };
+    ///
+    /// Never dropped with the thread: Windows has already killed the writers by
+    /// then, and waiting for them would crash the exit. `open` has it closed earlier.
+    static OPEN: ManuallyDrop<RefCell<Vec<Option<Open>>>> =
+        const { ManuallyDrop::new(RefCell::new(vec![])) };
 }
 
 fn with<R>(db: u32, f: impl FnOnce(&Open) -> Result<R>) -> Result<R> {
-    OPEN.with_borrow(|all| match all.get(db as usize) {
+    OPEN.with(|all| match all.borrow().get(db as usize) {
         Some(Some(open)) => f(open),
         _ => Err(Error::from_reason("the database is closed")),
     })
@@ -40,6 +44,7 @@ fn error(e: scree_engine::Error) -> Error {
 
 #[napi]
 pub fn open(
+    env: &Env,
     path: String,
     durability: String,
     done: Function<FnArgs<(Option<String>,)>, ()>,
@@ -62,10 +67,14 @@ pub fn open(
         engine: Engine::open(path, options).map_err(error)?,
         done: Arc::new(done),
     };
-    Ok(OPEN.with_borrow_mut(|all| {
+    let db = OPEN.with(|all| {
+        let mut all = all.borrow_mut();
         all.push(Some(open));
         all.len() as u32 - 1
-    }))
+    });
+    // For an app or a worker that ends without closing it.
+    env.add_env_cleanup_hook(db, close)?;
+    Ok(db)
 }
 
 /// Queues saves packed in one string, because one large call is far cheaper
@@ -124,7 +133,7 @@ pub fn count(db: u32) -> Result<u32> {
 
 #[napi]
 pub fn close(db: u32) {
-    let open = OPEN.with_borrow_mut(|all| all.get_mut(db as usize)?.take());
+    let open = OPEN.with(|all| all.borrow_mut().get_mut(db as usize)?.take());
     drop(open); // Waits for the last saves, so not while the list is borrowed.
 }
 

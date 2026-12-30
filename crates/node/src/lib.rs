@@ -1,9 +1,9 @@
 //! What JavaScript calls. Kept small: `packages/scree` gives it its shape.
 
-use std::{sync::Arc, time::Duration};
+use std::{cell::RefCell, sync::Arc, time::Duration};
 
 use napi::{
-    Status,
+    Env, JsString, Status,
     bindgen_prelude::{Error, FnArgs, Function, Result},
     threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
 };
@@ -15,10 +15,23 @@ use scree_engine::{Durability, Engine, Options, WriteBatch};
 /// while a save isn't confirmed.
 type Done = ThreadsafeFunction<Option<String>, (), FnArgs<(Option<String>,)>, Status, false, true>;
 
-#[napi]
-pub struct Native {
-    engine: Option<Engine>,
+struct Open {
+    engine: Engine,
     done: Arc<Done>,
+}
+
+thread_local! {
+    /// JavaScript names a database by its place in here. A class would be the
+    /// usual way, but unwrapping its object makes every read about 4% slower.
+    /// Places aren't used again, so an old number can't reach a newer database.
+    static OPEN: RefCell<Vec<Option<Open>>> = const { RefCell::new(vec![]) };
+}
+
+fn with<R>(db: u32, f: impl FnOnce(&Open) -> Result<R>) -> Result<R> {
+    OPEN.with_borrow(|all| match all.get(db as usize) {
+        Some(Some(open)) => f(open),
+        _ => Err(Error::from_reason("the database is closed")),
+    })
 }
 
 fn error(e: scree_engine::Error) -> Error {
@@ -26,101 +39,97 @@ fn error(e: scree_engine::Error) -> Error {
 }
 
 #[napi]
-impl Native {
-    #[napi(constructor)]
-    pub fn new(
-        path: String,
-        durability: String,
-        done: Function<FnArgs<(Option<String>,)>, ()>,
-    ) -> Result<Self> {
-        let durability = match durability.as_str() {
-            "strict" => Durability::Strict,
-            "batch" => Durability::Batch,
-            "relaxed" => Durability::Relaxed(Duration::from_secs(1)),
-            _ => return Err(Error::from_reason("durability is strict, batch or relaxed")),
-        };
-        let options = Options {
-            durability,
-            ..Options::default()
-        };
-        let done = done
-            .build_threadsafe_function::<Option<String>>()
-            .weak::<true>()
-            .build_callback(|c| Ok(FnArgs::from((c.value,))))?;
-        Ok(Self {
-            engine: Some(Engine::open(path, options).map_err(error)?),
-            done: Arc::new(done),
-        })
-    }
+pub fn open(
+    path: String,
+    durability: String,
+    done: Function<FnArgs<(Option<String>,)>, ()>,
+) -> Result<u32> {
+    let durability = match durability.as_str() {
+        "strict" => Durability::Strict,
+        "batch" => Durability::Batch,
+        "relaxed" => Durability::Relaxed(Duration::from_secs(1)),
+        _ => return Err(Error::from_reason("durability is strict, batch or relaxed")),
+    };
+    let options = Options {
+        durability,
+        ..Options::default()
+    };
+    let done = done
+        .build_threadsafe_function::<Option<String>>()
+        .weak::<true>()
+        .build_callback(|c| Ok(FnArgs::from((c.value,))))?;
+    let open = Open {
+        engine: Engine::open(path, options).map_err(error)?,
+        done: Arc::new(done),
+    };
+    Ok(OPEN.with_borrow_mut(|all| {
+        all.push(Some(open));
+        all.len() as u32 - 1
+    }))
+}
 
-    fn engine(&self) -> Result<&Engine> {
-        self.engine
-            .as_ref()
-            .ok_or_else(|| Error::from_reason("the database is closed"))
-    }
-
-    /// Queues saves packed in one string, because one large call is far cheaper
-    /// than many small ones. JSON has no bare control characters, so they can
-    /// separate its parts:
-    ///
-    /// - put: `+` key 0x1F value 0x1E
-    /// - delete: `-` key 0x1E
-    /// - end of a save: 0x1D
-    #[napi]
-    pub fn submit(&self, packed: String) -> Result<()> {
-        let mut batch = WriteBatch::with_capacity(packed.len() + packed.len() / 4);
-        let mut rest = packed.as_str();
-        let bad = || Error::from_reason("the saves are packed wrong");
-        while !rest.is_empty() {
-            if let Some(after) = rest.strip_prefix('\x1D') {
-                batch.end_save();
-                rest = after;
-                continue;
-            }
-            let (change, after) = rest.split_once('\x1E').ok_or_else(bad)?;
-            if let Some(put) = change.strip_prefix('+') {
-                let (key, value) = put.split_once('\x1F').ok_or_else(bad)?;
-                batch.put(key, value);
-            } else {
-                batch.delete(change.strip_prefix('-').ok_or_else(bad)?);
-            }
+/// Queues saves packed in one string, because one large call is far cheaper
+/// than many small ones. JSON has no bare control characters, so they can
+/// separate its parts:
+///
+/// - put: `+` key 0x1F value 0x1E
+/// - delete: `-` key 0x1E
+/// - end of a save: 0x1D
+#[napi]
+pub fn submit(db: u32, packed: String) -> Result<()> {
+    let mut batch = WriteBatch::with_capacity(packed.len() + packed.len() / 4);
+    let mut rest = packed.as_str();
+    let bad = || Error::from_reason("the saves are packed wrong");
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('\x1D') {
+            batch.end_save();
             rest = after;
+            continue;
         }
-        let done = self.done.clone();
-        self.engine()?.write_with(batch, move |r| {
+        let (change, after) = rest.split_once('\x1E').ok_or_else(bad)?;
+        if let Some(put) = change.strip_prefix('+') {
+            let (key, value) = put.split_once('\x1F').ok_or_else(bad)?;
+            batch.put(key, value);
+        } else {
+            batch.delete(change.strip_prefix('-').ok_or_else(bad)?);
+        }
+        rest = after;
+    }
+    with(db, |open| {
+        let done = open.done.clone();
+        open.engine.write_with(batch, move |r| {
             done.call(
                 r.err().map(|e| e.to_string()),
                 ThreadsafeFunctionCallMode::Blocking,
             );
         });
         Ok(())
-    }
+    })
+}
 
-    #[napi]
-    pub fn get(&self, key: String) -> Result<Option<String>> {
-        self.engine()?
-            // Only strings go in, but the file could have been written by other code.
-            .get_with(key, |v| String::from_utf8_lossy(v).into_owned())
-            .map_err(error)
-    }
+#[napi]
+pub fn get(env: &Env, db: u32, key: String) -> Result<Option<JsString<'_>>> {
+    with(db, |open| {
+        // JavaScript's copy is made straight from the record. Only strings go in,
+        // but the file could have been written by other code.
+        let text = |v: &[u8]| env.create_string(String::from_utf8_lossy(v));
+        open.engine.get_with(key, text).map_err(error)?.transpose()
+    })
+}
 
-    #[napi]
-    pub fn count(&self) -> Result<u32> {
-        Ok(self.engine()?.len() as u32)
-    }
+#[napi]
+pub fn count(db: u32) -> Result<u32> {
+    with(db, |open| Ok(open.engine.len() as u32))
+}
 
-    #[napi]
-    pub fn close(&mut self) {
-        self.engine = None;
-    }
+#[napi]
+pub fn close(db: u32) {
+    let open = OPEN.with_borrow_mut(|all| all.get_mut(db as usize)?.take());
+    drop(open); // Waits for the last saves, so not while the list is borrowed.
+}
 
-    /// For the benchmark: the cost of a call that does nothing.
-    #[napi]
-    pub fn nothing(&self) {}
-
-    /// For the benchmark: the cost of a key going in and a document coming out.
-    #[napi]
-    pub fn echo(&self, _key: String, value: String) -> String {
-        value
-    }
+/// For the benchmark: the cost of a key going in and a document coming out.
+#[napi]
+pub fn echo(env: &Env, _db: u32, _key: String, value: String) -> Result<JsString<'_>> {
+    env.create_string(value)
 }

@@ -3,18 +3,16 @@
 
 import { createRequire } from "node:module";
 
-interface Native {
-  submit(packed: string): void;
-  get(key: string): string | null;
-  count(): number;
-  close(): void;
-  nothing(): void;
-  echo(key: string, value: string): string;
-}
+/** Which open database, as a number, because that is the cheapest thing to hand over. */
+type Db = number;
 
-const require = createRequire(import.meta.url);
-const { Native } = require("../scree.node") as {
-  Native: new (path: string, durability: string, done: (error?: string | null) => void) => Native;
+export const native = createRequire(import.meta.url)("../scree.node") as {
+  open(path: string, durability: string, done: (error?: string | null) => void): Db;
+  submit(db: Db, packed: string): void;
+  get(db: Db, key: string): string | null;
+  count(db: Db): number;
+  close(db: Db): void;
+  echo(db: Db, key: string, value: string): string;
 };
 
 export type Durability = "strict" | "batch" | "relaxed";
@@ -30,7 +28,7 @@ const SEEN = 1 << 17;
 const CONTROL = /[\x00-\x1f]/;
 
 export class Store {
-  readonly native: Native;
+  readonly db: Db;
   #packed = "";
   #waiting: Waiting[] = [];
   /** Groups handed to the engine. It answers them in order. */
@@ -43,7 +41,7 @@ export class Store {
   /** `cacheBytes` counts JSON text; the parsed documents take a few times that. */
   constructor(path: string, durability: Durability = "batch", cacheBytes = 64 << 20) {
     this.#cache = new Cache(cacheBytes);
-    this.native = new Native(path, durability, (error) => {
+    this.db = native.open(path, durability, (error) => {
       const group = this.#sent.shift()!;
       if (this.#sent.length === 0) this.#alive.unref();
       // Again, because someone may have read the old document while this was on its way.
@@ -77,7 +75,7 @@ export class Store {
     this.#waiting = [];
     this.#forget(waiting);
     try {
-      this.native.submit(packed);
+      native.submit(this.db, packed);
     } catch (e) {
       for (const w of waiting) w.reject(e as Error);
       return;
@@ -97,7 +95,7 @@ export class Store {
   getDoc(key: string): unknown {
     const hit = this.#cache.get(key);
     if (hit !== undefined) return hit;
-    const json = this.native.get(key);
+    const json = native.get(this.db, key);
     if (json === null) return undefined;
     const doc = JSON.parse(json);
     // Freezing costs more than reading, so a document has to be asked for twice.
@@ -106,17 +104,19 @@ export class Store {
   }
 
   get(key: string): string | undefined {
-    return this.native.get(key) ?? undefined;
+    return native.get(this.db, key) ?? undefined;
   }
 
   close() {
-    this.native.close();
+    native.close(this.db);
   }
 }
 
 function freeze(value: unknown): unknown {
   if (typeof value === "object" && value !== null) {
-    for (const k in value) freeze((value as Record<string, unknown>)[k]);
+    // A list has its own loop, because walking it by key takes several times as long.
+    if (Array.isArray(value)) for (const v of value) freeze(v);
+    else for (const k in value) freeze((value as Record<string, unknown>)[k]);
     Object.freeze(value);
   }
   return value;

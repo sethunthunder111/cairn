@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Store } from "./store";
+import { native, Store } from "./store";
 
 let dir: string;
 let db: Store;
@@ -28,7 +28,7 @@ test("saves, reads, deletes and reopens", async () => {
   db = new Store(dir);
   expect(db.get("a")).toBeUndefined();
   expect(db.getDoc("b")).toEqual({ n: 2, text: 'තේ "quoted"\n\u001e 🪨' });
-  expect(db.native.count()).toBe(1);
+  expect(native.count(db.db)).toBe(1);
 });
 
 test("a cached document never outlives a save", async () => {
@@ -66,6 +66,21 @@ test("many saves in one turn go over in pieces and all arrive", async () => {
   const text = "x".repeat(300);
   await Promise.all(Array.from({ length: 5_000 }, (_, n) => db.save([[`k${n}`, doc(n, text)]])));
   for (let n = 0; n < 5_000; n++) expect(db.get(`k${n}`)).toBe(doc(n, text));
+});
+
+test("keys of every length and script are found", async () => {
+  const keys = ["a", "තේ", "🪨"].flatMap((c) => [1, 63, 64, 83, 84, 85, 249, 250, 251, 252, 253, 254, 255, 256, 257, 900].map((n) => c.repeat(n)));
+  await db.save(keys.map((k, n) => [k, doc(n)]));
+  keys.forEach((k, n) => expect(db.get(k)).toBe(doc(n)));
+  for (const k of keys) expect(db.get(`${k}!`)).toBeUndefined();
+  expect(db.get("")).toBeUndefined();
+});
+
+test("a closed database says so", async () => {
+  db.close();
+  db.close();
+  expect(() => db.get("a")).toThrow("the database is closed");
+  expect(db.save([["a", doc(1)]])).rejects.toThrow("the database is closed");
 });
 
 test("a save that can't be made is refused, and the next one works", async () => {

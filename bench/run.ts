@@ -11,7 +11,7 @@ import { closeSync, fdatasyncSync, fsyncSync, mkdtempSync, openSync, rmSync, wri
 import { cpus } from "node:os";
 import { join } from "node:path";
 import { open } from "lmdb";
-import { Store } from "scree";
+import { native, Store } from "scree";
 
 const ROUNDS = Number(process.env.ROUNDS ?? 9);
 const DOCS = 100_000;
@@ -99,7 +99,7 @@ await compare("Read one document by id, from the engine", DOCS, {
   "bun:sqlite": () => keys.forEach((k) => (sink += age(JSON.parse(select.get(k)!.json)))),
   "lmdb-js": () => keys.forEach((k) => (sink += age(lmdb.get(k)))),
   "floor: text in and out, and parse": () =>
-    keys.forEach((k, i) => (sink += age(JSON.parse(scree.native.echo(k, texts[i % 1000]!))))),
+    keys.forEach((k, i) => (sink += age(JSON.parse(native.echo(scree.db, k, texts[i % 1000]!))))),
 });
 
 await compare("Read a document that was read before", some.length, {

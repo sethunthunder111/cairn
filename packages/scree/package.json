@@ -3,5 +3,8 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "exports": "./src/store.ts"
+  "exports": "./src/scree.ts",
+  "devDependencies": {
+    "zod": "^4.6.7"
+  }
 }

@@ -11,7 +11,8 @@ import { closeSync, fdatasyncSync, fsyncSync, mkdtempSync, openSync, rmSync, wri
 import { cpus } from "node:os";
 import { join } from "node:path";
 import { open } from "lmdb";
-import { native, Store } from "scree";
+import { native } from "../packages/scree/src/native";
+import { Store } from "../packages/scree/src/store";
 
 const ROUNDS = Number(process.env.ROUNDS ?? 9);
 const DOCS = 100_000;
@@ -32,7 +33,7 @@ const doc = (i: number) => ({
 });
 const json = (i: number) => JSON.stringify(doc(i));
 
-const scree = new Store(join(dir, "scree"), "batch");
+const scree = await Store.open(join(dir, "scree"), "batch");
 
 const sqlite = new Database(join(dir, "sqlite.db"));
 sqlite.run("PRAGMA journal_mode = WAL");
@@ -152,7 +153,7 @@ for (const together of [100, 1000]) {
 }
 
 closeSync(floor);
-scree.close();
+await scree.close();
 sqlite.close();
 await lmdb.close();
 process.exit(sink === 0 ? 1 : 0);

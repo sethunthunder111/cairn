@@ -18,5 +18,6 @@ jobs:
       - run: cargo test --release -- --nocapture
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
+      - run: bunx tsc -p .
       - run: bun run build
       - run: bun test packages

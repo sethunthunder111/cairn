@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 [dependencies]
 napi = { version = "3", features = ["napi8"] }
 napi-derive = "3"
+scree-docs = { path = "../docs" }
 scree-engine = { path = "../engine" }
 
 [build-dependencies]

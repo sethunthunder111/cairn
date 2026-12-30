@@ -37,9 +37,10 @@ pub use batch::WriteBatch;
 pub use error::{Error, Result};
 pub use recovery::Report;
 
-use index::{Index, Location};
+use index::Index;
+pub use index::Location;
 use record::HEADER;
-use writer::{Message, Writer};
+use writer::{Message, Save, Writer};
 
 /// When a save counts as done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +86,8 @@ impl Default for Options {
 struct Shared {
     index: Index,
     segments: RwLock<Vec<Arc<File>>>,
+    /// Held by the writer while a group of saves becomes visible, and by `at_one_moment`.
+    moment: RwLock<()>,
 }
 
 impl Shared {
@@ -145,6 +148,7 @@ impl Engine {
         let shared = Arc::new(Shared {
             index: found.index,
             segments: RwLock::new(files),
+            moment: RwLock::new(()),
         });
         let writer = Writer {
             dir: dir.into(),
@@ -196,13 +200,58 @@ impl Engine {
         self.wait(|done| self.write_with(batch, done))
     }
 
-    /// Queues the batch and returns at once. `done` runs on the writer thread,
+    /// Queues the batch and returns at once. Batches are answered in order. `done` runs on the writer thread,
     /// so it must be quick and must not panic or save anything itself and wait.
     pub fn write_with(&self, batch: WriteBatch, done: impl FnOnce(Result<u64>) + Send + 'static) {
-        match batch.check() {
-            Ok(()) => self.send(Message::Write(batch, Box::new(done))),
-            Err(e) => done(Err(e)),
-        }
+        self.write_applied(batch, || {}, done);
+    }
+
+    /// Like [`write_with`](Self::write_with), with a second callback that runs only
+    /// if the batch is saved, at the moment readers start to see it. It is where an
+    /// index over the values is kept in step (see [`at_one_moment`](Self::at_one_moment)).
+    pub fn write_applied(
+        &self,
+        batch: WriteBatch,
+        applied: impl FnOnce() + Send + 'static,
+        done: impl FnOnce(Result<u64>) + Send + 'static,
+    ) {
+        let done = Box::new(done);
+        self.send(match batch.check() {
+            Ok(()) => Message::Write(Save {
+                batch,
+                applied: Box::new(applied),
+                done,
+            }),
+            Err(e) => Message::Refuse(e, done),
+        });
+    }
+
+    /// Runs `f` while no save becomes visible, so everything it looks up belongs
+    /// together. Saves wait for it, so it must only do quick work in memory.
+    /// What it found can be read afterwards with [`read_at`](Self::read_at).
+    pub fn at_one_moment<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _moment = self.shared.moment.read();
+        f()
+    }
+
+    /// Where the key's value is on disk. A later save doesn't change what is there.
+    pub fn locate(&self, key: impl AsRef<[u8]>) -> Option<Location> {
+        self.shared.index.get(key.as_ref())
+    }
+
+    /// Every key that starts with `prefix`, in no order. Looks at all keys there are.
+    pub fn scan(&self, prefix: &[u8]) -> Vec<(Box<[u8]>, Location)> {
+        self.shared.index.scan(prefix)
+    }
+
+    /// Hands `f` the value that [`locate`](Self::locate) or [`scan`](Self::scan) found.
+    pub fn read_at<R>(
+        &self,
+        key: impl AsRef<[u8]>,
+        at: Location,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R> {
+        self.read(key.as_ref(), at, f)
     }
 
     /// Flushes everything saved so far. Only useful with [`Durability::Relaxed`].

@@ -11,11 +11,12 @@ use std::{
 
 const SHARDS: usize = 64;
 
-#[derive(Clone, Copy, Debug)]
+/// Where a record is. The order is the order in which they were saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Location {
-    pub segment: u32,
-    pub offset: u32,
-    pub value_len: u32,
+    pub(crate) segment: u32,
+    pub(crate) offset: u32,
+    pub(crate) value_len: u32,
 }
 
 type Shard = HashMap<Key, Location, Seed>;
@@ -148,6 +149,19 @@ impl Index {
                 .unwrap_or_else(PoisonError::into_inner),
             change,
         );
+    }
+
+    pub fn scan(&self, prefix: &[u8]) -> Vec<(Box<[u8]>, Location)> {
+        let mut found = vec![];
+        for s in 0..SHARDS {
+            for (key, at) in self.read(s).iter() {
+                let key: &[u8] = key.borrow();
+                if key.starts_with(prefix) {
+                    found.push((key.into(), *at));
+                }
+            }
+        }
+        found
     }
 
     pub fn len(&self) -> usize {

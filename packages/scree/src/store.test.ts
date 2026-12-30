@@ -2,17 +2,18 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { native, Store } from "./store";
+import { native } from "./native";
+import { Store } from "./store";
 
 let dir: string;
 let db: Store;
 
-beforeEach(() => {
+beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "scree-"));
-  db = new Store(dir);
+  db = await Store.open(dir);
 });
-afterEach(() => {
-  db.close();
+afterEach(async () => {
+  await db.close();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -24,8 +25,8 @@ test("saves, reads, deletes and reopens", async () => {
     ["b", doc(2, 'තේ "quoted"\n\u001e 🪨')],
   ]);
   await db.save([["a", undefined]]);
-  db.close();
-  db = new Store(dir);
+  await db.close();
+  db = await Store.open(dir);
   expect(db.get("a")).toBeUndefined();
   expect(db.getDoc("b")).toEqual({ n: 2, text: 'තේ "quoted"\n\u001e 🪨' });
   expect(native.count(db.db)).toBe(1);
@@ -55,8 +56,8 @@ test("a shared document can't be changed", async () => {
 });
 
 test("the cache stays within its limit and still answers right", async () => {
-  db.close();
-  db = new Store(dir, "batch", 2_000);
+  await db.close();
+  db = await Store.open(dir, "batch", 2_000);
   await db.save(Array.from({ length: 500 }, (_, n) => [`k${n}`, doc(n)]));
   for (let round = 0; round < 4; round++)
     for (let n = 0; n < 500; n++) expect(db.getDoc(`k${n}`)).toEqual({ n, text: "" });
@@ -77,23 +78,27 @@ test("keys of every length and script are found", async () => {
 });
 
 test("a closed database says so", async () => {
-  db.close();
-  db.close();
+  await Promise.all([db.close(), db.close()]);
   expect(() => db.get("a")).toThrow("the database is closed");
-  expect(db.save([["a", doc(1)]])).rejects.toThrow("the database is closed");
+  await expect(db.save([["a", doc(1)]])).rejects.toThrow("the database is closed");
 });
 
 test("a save that can't be made is refused, and the next one works", async () => {
-  expect(db.save([["a\x1fb", doc(1)]])).rejects.toThrow("control characters");
-  expect(db.save([["k".repeat(70_000), doc(1)]])).rejects.toThrow("65,535");
+  await expect(db.save([["a\x1fb", doc(1)]])).rejects.toThrow("control characters");
+  await expect(db.save([["k".repeat(70_000), doc(1)]])).rejects.toThrow("65,535");
   await db.save([["a", doc(1)]]);
   expect(db.get("a")).toBe(doc(1));
+  // Answered in turn: the refused one doesn't take the place of one before it.
+  const first = db.save([["first", doc(1, "x".repeat(40_000))]]);
+  const refused = db.save([["k".repeat(70_000), doc(1)]]);
+  const results = await Promise.allSettled([first, refused]);
+  expect(results.map((r) => r.status)).toEqual(["fulfilled", "rejected"]);
 });
 
 test("the process waits for a save, and then ends", async () => {
   const code = `
     const { Store } = await import(${JSON.stringify(join(import.meta.dir, "store.ts"))});
-    new Store(${JSON.stringify(join(dir, "other"))}).save([["a", "1"]]).then(() => console.log("saved"));
+    (await Store.open(${JSON.stringify(join(dir, "other"))})).save([["a", "1"]]).then(() => console.log("saved"));
   `;
   const p = Bun.spawn([process.execPath, "-e", code], { stdout: "pipe" });
   expect(await new Response(p.stdout).text()).toBe("saved\n");
@@ -104,7 +109,7 @@ test("a worker that is stopped lets go of its database", async () => {
   const path = join(dir, "other");
   const code = `
     const { Store } = await import(${JSON.stringify(join(import.meta.dir, "store.ts"))});
-    globalThis.db = new Store(${JSON.stringify(path)});
+    globalThis.db = await Store.open(${JSON.stringify(path)});
     await globalThis.db.save([["a", "1"]]);
     postMessage("saved");
     setInterval(() => {}, 1000);
@@ -119,9 +124,9 @@ test("a worker that is stopped lets go of its database", async () => {
   for (let i = 0; i < 100 && again === undefined; i++) {
     await Bun.sleep(20);
     try {
-      again = new Store(path);
+      again = await Store.open(path);
     } catch {}
   }
   expect(again?.get("a")).toBe("1");
-  again?.close();
+  await again?.close();
 });

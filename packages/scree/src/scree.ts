@@ -1,0 +1,569 @@
+// The typed collections.
+//
+// Everything a save depends on is read and checked in one go, without waiting in
+// between, so no other save can slip in. If one of those documents is still on its
+// way to the disk, the save waits for that first and then looks again. So nothing
+// is ever built on a save that may still fail.
+
+import { type Condition, fromNative, native, type Problem, ScreeError } from "./native";
+import { type Durability, freeze, type Group, Store } from "./store";
+import type {
+  Changed,
+  Collection,
+  CollectionOptions,
+  Database,
+  Defined,
+  Doc,
+  OptionsFor,
+  Query,
+  Schema,
+} from "./types";
+import { check, copy, type Fields, newId, patched } from "./values";
+
+export { type Code, ScreeError } from "./native";
+export type { Changed, Collection, Database, Doc, Patch, Query, Schema, Where } from "./types";
+
+export interface Options {
+  /**
+   * `"safe"`, the default: a save is confirmed once it is on disk.
+   * `"fast"`: at once, and a power cut can lose about the last fifth of a second.
+   */
+  durability?: "safe" | "fast";
+  /** How much JSON text's worth of documents is kept ready. 64 MiB by default. */
+  cacheBytes?: number;
+}
+
+/** A schema with an `id`, and what to know about its documents. */
+export function collection<S extends Schema<any, { id: string }>>(schema: S, options: OptionsFor<S> = {}): Defined<S> {
+  return { schema, options };
+}
+
+/** Opens the folder, or makes it. */
+export async function scree<const C extends Record<string, Defined<any>>>(
+  path: string,
+  collections: C,
+  { durability = "safe", cacheBytes }: Options = {},
+): Promise<Database<C>> {
+  for (const name in collections) {
+    if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(name) || name === "write" || name === "close" || name === "then") {
+      throw new ScreeError("invalid", `a collection can't be named ${name}`, { collection: name });
+    }
+  }
+  const mode: Durability = { safe: "batch", fast: "relaxed" }[durability] as Durability;
+  if (mode === undefined) throw new ScreeError("invalid", "durability is safe or fast");
+  const store = await Store.open(path, mode, cacheBytes);
+  const saver = new Saver(store);
+  const db: Record<PropertyKey, unknown> = {
+    write: (list: (tx: unknown) => unknown) => write(saver, all, list),
+    close: () => store.close(),
+    [Symbol.asyncDispose]: () => store.close(),
+  };
+  const all: Info[] = [];
+  try {
+    for (const [name, { schema, options }] of Object.entries(collections)) {
+      const info = new Info(store, name, schema, options);
+      await info.prepare();
+      all.push(info);
+      db[name] = calls(saver, info);
+    }
+  } catch (e) {
+    await store.close();
+    throw fromNative(e);
+  }
+  return db as Database<C>;
+}
+
+/** Lets everything else have a turn. */
+const pause = () => new Promise<void>((resolve) => setImmediate(resolve));
+/** How many documents are handled between pauses. */
+const SOME = 200;
+
+/** A field's name as it stands in JSON, without the quotes. */
+const inJson = (field: string) => JSON.stringify(field).slice(1, -1);
+
+/** One collection: its schema, its indexes and its number in Rust. */
+class Info {
+  readonly number: number;
+  readonly prefix: string;
+  readonly indexes: { field: string; unique: boolean }[];
+  readonly watchers = new Set<{ conditions: Condition[]; changed: (c: Changed<any>) => void }>();
+
+  constructor(
+    readonly store: Store,
+    readonly name: string,
+    readonly schema: Schema,
+    readonly options: CollectionOptions<any>,
+  ) {
+    const { unique = [], index = [] } = options;
+    const fields = new Set<string>([...unique, ...index]);
+    this.indexes = [...fields].map((field) => ({ field, unique: unique.includes(field as never) }));
+    this.prefix = `${name}/`;
+    this.number = native.addCollection(
+      store.db,
+      name,
+      this.indexes.map((i) => ({ ...i, field: inJson(i.field) })),
+    );
+  }
+
+  /** Fills the indexes, and finds out early if old documents don't fit the schema. */
+  async prepare() {
+    const { store, number, name } = this;
+    const { upgrade } = this.options;
+    const list = await store.read(() => native.list(store.db, number));
+    for (let from = 0; ; from += SOME) {
+      const page = JSON.parse(await store.read(() => native.readList(store.db, list, from, upgrade ? SOME : 1)));
+      for (const old of page) {
+        let now: string;
+        try {
+          now = JSON.stringify(copy(this.fix(old)));
+        } catch (e) {
+          if (!(e instanceof ScreeError)) throw e;
+          const { field, id } = e;
+          throw new ScreeError("invalid", `${e.message}. Give a new field a default, or use upgrade`, {
+            collection: name,
+            field,
+            id,
+          });
+        }
+        if (upgrade && now !== JSON.stringify(old)) native.setUpgraded(store.db, number, old.id, now);
+      }
+      if (!upgrade || page.length === 0) break;
+    }
+    for (;;) {
+      const problem = await store.read(() => native.build(store.db, number));
+      if (problem.field === undefined) return;
+      if (problem.ids) {
+        const field = JSON.parse(`"${problem.field}"`);
+        const [a, b] = problem.ids;
+        throw new ScreeError("unique", `${name} ${a} and ${b} have the same ${field}`, {
+          collection: name,
+          field,
+          id: b,
+        });
+      }
+      this.learn(problem);
+    }
+  }
+
+  /** What is on disk, as the schema wants it now. */
+  readonly fix = (old: unknown): Fields => {
+    const { upgrade } = this.options;
+    const id = (old as Fields).id as string;
+    try {
+      const doc = check(this.schema, upgrade ? upgrade(old) : old, this.name, `${this.name} ${id}`);
+      if (doc.id !== id) throw new ScreeError("invalid", `reading ${this.name} ${id} changed its id`);
+      return doc;
+    } catch (e) {
+      if (!(e instanceof ScreeError)) throw e;
+      throw new ScreeError(e.code, e.message, { collection: this.name, field: e.field, id });
+    }
+  };
+
+  /** Tells Rust what documents without this field have in it. */
+  learn({ field, sample }: Problem) {
+    const value = this.fix(JSON.parse(sample!))[JSON.parse(`"${field}"`)];
+    native.setDefault(this.store.db, this.number, field!, value === undefined ? undefined : json(value));
+  }
+
+  key(id: unknown): string {
+    // The engine's own limit is larger. Longer ones are a mistake, or an attack.
+    if (typeof id !== "string" || id === "" || id.length > 1000 || /[\x00-\x1f]/.test(id)) {
+      const why = "an id is 1 to 1,000 characters of text, without control characters";
+      throw new ScreeError("invalid", why, { collection: this.name, field: "id" });
+    }
+    return this.prefix + id;
+  }
+
+  /** The document that is on disk. */
+  read(id: string): Fields | undefined {
+    return this.store.getDoc(this.key(id), this.fix as (old: unknown) => unknown) as Fields | undefined;
+  }
+
+  checked(doc: Fields): Fields {
+    const out = copy(check(this.schema, doc, this.name, `a document for ${this.name}`));
+    this.key(out.id);
+    // A schema can turn a value into something that it won't take back, and then
+    // the document could be saved but never read. Trying that each time would cost
+    // more than the check itself, so only if a value changed its type, or once.
+    let sure = this.#readable;
+    for (const field in out) if (typeof out[field] !== typeof doc[field] && field in doc) sure = false;
+    if (!sure) {
+      try {
+        this.fix(JSON.parse(JSON.stringify(out)));
+      } catch (e) {
+        if (!(e instanceof ScreeError)) throw e;
+        const why = `${this.name} can't read back what it saves (${e.message}). For a date, use z.coerce.date()`;
+        throw new ScreeError("invalid", why, { collection: this.name, field: e.field });
+      }
+      this.#readable = true;
+    }
+    return out;
+  }
+  #readable = false;
+}
+
+const json = (value: unknown) => JSON.stringify(copy(value));
+
+type Step = { info: Info; id: string; if?: Condition[] } & (
+  | { do: "insert" | "put"; doc: Fields }
+  | { do: "update"; patch: Fields }
+  | { do: "delete" }
+);
+
+/** A document that a save touches. */
+type Touched = { info: Info; id: string; before: Fields | undefined; now: Fields | undefined };
+
+class Busy {
+  constructor(readonly group: Group) {}
+}
+
+class Saver {
+  /**
+   * What saves that aren't confirmed yet have made of documents (by key) and of
+   * unique values (by `uniqueKey`, to the id that has it).
+   */
+  #pending = new Map<string, { group: Group; value: unknown }>();
+
+  constructor(readonly store: Store) {}
+
+  /** Does all of the steps or none, and returns the documents they touched. */
+  async save(steps: Step[]): Promise<Map<string, Touched>> {
+    for (;;) {
+      try {
+        const touched = this.#work(steps);
+        const group = this.#queue(touched);
+        await group?.done.promise;
+        return touched;
+      } catch (e) {
+        if (!(e instanceof Busy)) throw e;
+        await e.group.done.promise.catch(() => {});
+      }
+    }
+  }
+
+  /** What an unconfirmed save made of it. Throws `Busy` if that can't be built on. */
+  #ahead(key: string): { value: unknown } | undefined {
+    const ahead = this.#pending.get(key);
+    // What goes to the disk together with us succeeds or fails together with us.
+    if (ahead !== undefined && ahead.group !== this.store.next) throw new Busy(ahead.group);
+    return ahead;
+  }
+
+  #work(steps: Step[]): Map<string, Touched> {
+    const touched = new Map<string, Touched>();
+    for (const step of steps) {
+      const { info, id } = step;
+      const key = info.key(id);
+      let t = touched.get(key);
+      if (t === undefined) {
+        const ahead = this.#ahead(key);
+        const before = (ahead ? ahead.value : info.read(id)) as Fields | undefined;
+        t = { info, id, before, now: before };
+        touched.set(key, t);
+      }
+      const about = { collection: info.name, id };
+      if (step.do === "update" && t.now === undefined) {
+        throw new ScreeError("not_found", `there is no ${info.name} ${id}`, about);
+      }
+      if (step.if && !native.matches(JSON.stringify(t.now), step.if)) {
+        throw new ScreeError("conflict", `${info.name} ${id} doesn't pass the if`, about);
+      }
+      if (step.do === "insert" && t.now !== undefined) {
+        throw new ScreeError("unique", `there already is a ${info.name} ${id}`, { ...about, field: "id" });
+      }
+      if (step.do === "delete") t.now = undefined;
+      else if (step.do === "update") t.now = info.checked(patched(t.now!, step.patch));
+      else t.now = step.doc;
+    }
+    this.#checkUnique(touched);
+    return touched;
+  }
+
+  #checkUnique(touched: Map<string, Touched>) {
+    const taken = new Set<string>();
+    for (const { info, id, before, now } of touched.values()) {
+      for (const [i, { field, unique }] of info.indexes.entries()) {
+        const value = now?.[field];
+        if (!unique || value === undefined || value === null) continue;
+        const text = JSON.stringify(value);
+        const key = uniqueKey(info, i, text);
+        const twice = taken.has(key);
+        taken.add(key);
+        if (!twice && before !== undefined && JSON.stringify(before[field]) === text) continue;
+        const ahead = this.#ahead(key);
+        const owner = ahead ? (ahead.value as string | null) : native.first(info.store.db, info.number, i, text);
+        // The owner may be giving it up in this same save.
+        const leaving = owner !== null && touched.get(info.prefix + owner);
+        const free = owner === null || owner === id || (leaving && JSON.stringify(leaving.now?.[field]) !== text);
+        if (twice || !free) {
+          const about = { collection: info.name, field, id };
+          throw new ScreeError("unique", `another document in ${info.name} has this ${field}`, about);
+        }
+      }
+    }
+  }
+
+  #queue(touched: Map<string, Touched>): Group | undefined {
+    const changes: [string, string | undefined][] = [];
+    const values = new Map<string, unknown>();
+    let indexes = "";
+    for (const [key, { info, id, before, now }] of touched) {
+      if (now === before) continue;
+      changes.push([key, now && JSON.stringify(now)]);
+      values.set(key, now);
+      if (info.options.upgrade) indexes += `~${info.number}\x1f${id}\x1e`;
+      for (const [i, { field, unique }] of info.indexes.entries()) {
+        const old = before && indexed(before[field]);
+        const next = now && indexed(now[field]);
+        if (old === next) continue;
+        const at = `${info.number}\x1f${i}\x1f${id}\x1f`;
+        if (old !== undefined) {
+          indexes += `-${at}${old}\x1e`;
+          const freed = uniqueKey(info, i, old);
+          if (unique && !values.has(freed)) values.set(freed, null);
+        }
+        if (next !== undefined) {
+          indexes += `+${at}${next}\x1e`;
+          if (unique) values.set(uniqueKey(info, i, next), id);
+        }
+      }
+    }
+    if (changes.length === 0) return;
+    const group = this.store.add(changes, indexes);
+    for (const [key, value] of values) this.#pending.set(key, { group, value });
+    group.after.push((saved) => {
+      for (const key of values.keys()) this.#pending.delete(key);
+      if (saved) for (const t of touched.values()) if (t.now !== t.before && t.info.watchers.size > 0) tell(t);
+    });
+    return group;
+  }
+}
+
+/** A field that isn't there has an entry too, or sorting by it would miss documents. */
+const indexed = (value: unknown) => (value === undefined ? "" : JSON.stringify(value));
+/** Can't be a document's key, because those have no control characters. */
+const uniqueKey = (info: Info, index: number, text: string) => `${info.number}\x1f${index}\x1f${text}`;
+
+function tell({ info, id, before, now }: Touched) {
+  const type = now === undefined ? "delete" : before === undefined ? "insert" : "update";
+  const texts = [before, now].filter((d) => d !== undefined).map((d) => JSON.stringify(d));
+  for (const w of info.watchers) {
+    if (!texts.some((text) => native.matches(text, w.conditions))) continue;
+    // By itself, so that an error in there doesn't reach the save.
+    queueMicrotask(() => info.watchers.has(w) && w.changed({ type, id, doc: now && freeze(now) }));
+  }
+}
+
+/** Reads what the caller asks for into steps. */
+const steps = {
+  insert(info: Info, doc: Fields): Step {
+    const made = info.checked({ ...doc, id: doc.id ?? newId() });
+    return { info, id: made.id as string, do: "insert", doc: made };
+  },
+  put(info: Info, doc: Fields): Step {
+    const made = info.checked(doc);
+    return { info, id: made.id as string, do: "put", doc: made };
+  },
+  update(info: Info, id: string, patch: Fields, options?: { if?: Fields }): Step {
+    return { info, id, do: "update", patch, if: options?.if && conditions(info, options.if) };
+  },
+  delete(info: Info, id: string): Step {
+    return { info, id, do: "delete" };
+  },
+};
+
+function calls(saver: Saver, info: Info): Collection<any, any> {
+  const { store } = info;
+  const one = async (step: Step) => (await saver.save([step])).get(info.key(step.id))!;
+  const saved = async (step: Step) => (await one(step)).now as Doc<any>;
+  return {
+    async get(by: string | Fields) {
+      if (typeof by === "string") return info.read(by);
+      const [[field, value] = [], ...more] = Object.entries(by);
+      const i = info.indexes.findIndex((x) => x.field === field && x.unique);
+      if (i < 0 || more.length > 0 || value === undefined || value === null) {
+        throw new ScreeError("invalid", "get takes an id, or one unique field and its value", {
+          collection: info.name,
+          field,
+        });
+      }
+      const id = await store.read(async () => native.first(store.db, info.number, i, json(value)));
+      return id === null ? undefined : info.read(id);
+    },
+    async getMany(ids) {
+      const docs: (Fields | undefined)[] = [];
+      for (const id of ids) {
+        docs.push(info.read(id));
+        if (docs.length % SOME === 0) await pause();
+      }
+      return docs;
+    },
+    insert: async (doc) => saved(steps.insert(info, doc)),
+    async insertMany(docs) {
+      const all: Step[] = [];
+      for (const doc of docs) {
+        all.push(steps.insert(info, doc));
+        if (all.length % SOME === 0) await pause();
+      }
+      const touched = await saver.save(all);
+      return all.map((s) => touched.get(info.key(s.id))!.now as Doc<any>);
+    },
+    put: async (doc) => saved(steps.put(info, doc)),
+    update: async (id, patch, options) => saved(steps.update(info, id, patch, options)),
+    delete: async (id) => (await one(steps.delete(info, id))).before !== undefined,
+    find: (where = {}) => new Search(info, conditions(info, where)),
+    watch(where, changed) {
+      const w = { conditions: conditions(info, where), changed };
+      info.watchers.add(w);
+      return () => void info.watchers.delete(w);
+    },
+  };
+}
+
+async function write(saver: Saver, all: Info[], list: (tx: unknown) => unknown): Promise<void> {
+  const todo: Step[] = [];
+  const tx = Object.fromEntries(
+    all.map((info) => [
+      info.name,
+      {
+        insert(doc: Fields) {
+          const step = steps.insert(info, doc);
+          todo.push(step);
+          return step.id;
+        },
+        put: (doc: Fields) => void todo.push(steps.put(info, doc)),
+        update: (id: string, patch: Fields, options?: { if?: Fields }) =>
+          void todo.push(steps.update(info, id, patch, options)),
+        delete: (id: string) => void todo.push(steps.delete(info, id)),
+      },
+    ]),
+  );
+  if (list(tx) !== undefined) {
+    throw new ScreeError("invalid", "the function for db.write can't return anything, so it can't be async either");
+  }
+  await saver.save(todo);
+}
+
+/** Checks a `where` and writes it the way Rust takes it. */
+function conditions(info: Info, where: Fields): Condition[] {
+  const out: Condition[] = [];
+  for (const [name, test] of Object.entries(where)) {
+    const field = inJson(name);
+    const wrong = (why: string) =>
+      new ScreeError("invalid", `${name}: ${why}`, { collection: info.name, field: name });
+    const value = (v: unknown) => {
+      // Leaving it out would find everything, which is never what was meant.
+      if (v === undefined) throw wrong("undefined isn't a value to look for. Use { $exists: false }");
+      if (typeof v === "object" && v !== null && !(v instanceof Date)) throw wrong("only plain values can be compared");
+      return json(v);
+    };
+    if (typeof test !== "object" || test === null || test instanceof Date) {
+      out.push({ field, test: "$in", values: [value(test)] });
+      continue;
+    }
+    const tests = Object.entries(test);
+    if (tests.length === 0) throw wrong("there is no test in it");
+    for (const [kind, v] of tests) {
+      if (kind === "$eq") out.push({ field, test: "$in", values: [value(v)] });
+      else if (kind === "$in") {
+        if (!Array.isArray(v)) throw wrong("$in takes a list");
+        out.push({ field, test: kind, values: v.map(value) });
+      } else if (kind === "$exists") {
+        if (typeof v !== "boolean") throw wrong("$exists takes true or false");
+        out.push({ field, test: kind, values: [String(v)] });
+      } else if (["$ne", "$gt", "$gte", "$lt", "$lte"].includes(kind)) {
+        out.push({ field, test: kind, values: [value(v)] });
+      } else throw wrong(`there is no ${kind}`);
+    }
+  }
+  return out;
+}
+
+class Search implements Query<any> {
+  #info: Info;
+  #conditions: Condition[];
+  #sort: string | undefined;
+  #down = false;
+  #limit: number | undefined;
+
+  constructor(info: Info, conditions: Condition[]) {
+    this.#info = info;
+    this.#conditions = conditions;
+  }
+
+  #with(change: (copy: Search) => void): Search {
+    const next = new Search(this.#info, this.#conditions);
+    next.#sort = this.#sort;
+    next.#down = this.#down;
+    next.#limit = this.#limit;
+    change(next);
+    return next;
+  }
+
+  sort(key: string) {
+    return this.#with((s) => {
+      s.#down = key.startsWith("-");
+      s.#sort = s.#down ? key.slice(1) : key;
+    });
+  }
+
+  limit(count: number) {
+    if (!Number.isInteger(count) || count < 0 || count > 0xffffffff) {
+      throw new ScreeError("invalid", "a limit is a whole number from 0");
+    }
+    return this.#with((s) => {
+      s.#limit = count;
+    });
+  }
+
+  async #run(count: boolean) {
+    const { store, number } = this.#info;
+    for (;;) {
+      const found = await store.read(async () =>
+        native.find(store.db, {
+          collection: number,
+          conditions: this.#conditions,
+          sort: this.#sort === undefined ? undefined : inJson(this.#sort),
+          down: this.#down,
+          limit: this.#limit,
+          count,
+        }),
+      );
+      if (!found.problem) return found;
+      this.#info.learn(found.problem);
+    }
+  }
+
+  async #docs(): Promise<Doc<any>[]> {
+    const { pages } = await this.#run(false);
+    const docs: Doc<any>[] = [];
+    for (const [i, page] of pages.entries()) {
+      if (i > 0) await pause();
+      for (const old of JSON.parse(page)) docs.push(this.#info.fix(old));
+    }
+    return docs;
+  }
+
+  // biome-ignore lint/suspicious/noThenProperty: a query can be awaited.
+  then<A = Doc<any>[], B = never>(
+    done?: ((docs: Doc<any>[]) => A | PromiseLike<A>) | null,
+    failed?: ((e: unknown) => B | PromiseLike<B>) | null,
+  ): Promise<A | B> {
+    return this.#docs().then(done, failed);
+  }
+
+  async first() {
+    return (await this.limit(Math.min(this.#limit ?? 1, 1)).#docs())[0];
+  }
+
+  async count() {
+    return (await this.#run(true)).count;
+  }
+
+  async explain() {
+    const start = performance.now();
+    const found = await this.#run(false);
+    const index = found.index === undefined ? null : this.#info.indexes[found.index]!.field;
+    return { index, read: found.read, returned: found.count, ms: performance.now() - start };
+  }
+}

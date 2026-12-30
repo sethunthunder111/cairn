@@ -1,0 +1,10 @@
+[package]
+name = "scree-docs"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+description = "Collections of JSON documents on the storage engine: indexes and queries"
+
+[dependencies]
+scree-engine = { path = "../engine" }

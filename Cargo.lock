@@ -243,6 +243,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
+name = "scree-docs"
+version = "0.0.0"
+dependencies = [
+ "scree-engine",
+]
+
+[[package]]
 name = "scree-engine"
 version = "0.0.0"
 
@@ -253,6 +260,7 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "scree-docs",
  "scree-engine",
 ]
 

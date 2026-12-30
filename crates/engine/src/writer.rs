@@ -24,8 +24,18 @@ use crate::{
 pub type Done = Box<dyn FnOnce(Result<u64>) + Send>;
 
 pub enum Message {
-    Write(WriteBatch, Done),
+    Write(Save),
+    /// A batch that can't be saved. It waits its turn, so that callers hear about
+    /// their batches in the order they made them.
+    Refuse(Error, Done),
     Sync(Done),
+}
+
+pub struct Save {
+    pub batch: WriteBatch,
+    /// Runs once the batch is on disk, at the moment readers start to see it.
+    pub applied: Box<dyn FnOnce() + Send>,
+    pub done: Done,
 }
 
 /// One flush covers at most about this much, so a flood of saves can't make
@@ -98,8 +108,12 @@ impl Writer {
                     Err(RecvTimeoutError::Disconnected) => break,
                 },
             };
-            let (batch, done) = match first {
-                Message::Write(b, d) => (b, d),
+            let save = match first {
+                Message::Write(save) => save,
+                Message::Refuse(e, done) => {
+                    done(Err(e));
+                    continue;
+                }
                 Message::Sync(d) => {
                     let r = self.sync().map(|()| self.lsn);
                     due = None;
@@ -107,13 +121,13 @@ impl Writer {
                     continue;
                 }
             };
-            let mut size = batch.buf.len();
-            let mut group = vec![(batch, done)];
+            let mut size = save.batch.buf.len();
+            let mut group = vec![save];
             while self.durability != Durability::Strict && size < GROUP_BYTES {
                 match rx.try_recv() {
-                    Ok(Message::Write(b, d)) => {
-                        size += b.buf.len();
-                        group.push((b, d));
+                    Ok(Message::Write(save)) => {
+                        size += save.batch.buf.len();
+                        group.push(save);
                     }
                     Ok(other) => {
                         held = Some(other);
@@ -173,26 +187,36 @@ impl Writer {
         e
     }
 
-    fn save(&mut self, mut group: Vec<(WriteBatch, Done)>) {
+    fn save(&mut self, mut group: Vec<Save>) {
         let mut buf = match &mut group[..] {
-            [(only, _)] => std::mem::take(&mut only.buf),
+            [only] => std::mem::take(&mut only.batch.buf),
             many => {
-                let mut buf = Vec::with_capacity(many.iter().map(|(b, _)| b.buf.len()).sum());
-                many.iter().for_each(|(b, _)| buf.extend_from_slice(&b.buf));
+                let mut buf = Vec::with_capacity(many.iter().map(|s| s.batch.buf.len()).sum());
+                many.iter()
+                    .for_each(|s| buf.extend_from_slice(&s.batch.buf));
                 buf
             }
         };
         let len = buf.len();
         if let Err(e) = self.write(&mut buf) {
-            for (_, done) in group {
-                done(Err(e.clone()));
+            for save in group {
+                (save.done)(Err(e.clone()));
             }
             return;
         }
-        self.apply(&buf[..len], self.end - len as u64);
-        let mut lsn = self.lsn - group.iter().map(|(b, _)| b.saves).sum::<u64>();
-        for (batch, done) in group {
-            lsn += batch.saves;
+        let mut lsn = self.lsn;
+        let mut dones = Vec::with_capacity(group.len());
+        {
+            let _moment = self.shared.moment.write();
+            self.apply(&buf[..len], self.end - len as u64);
+            lsn -= group.iter().map(|s| s.batch.saves).sum::<u64>();
+            for save in group {
+                (save.applied)();
+                lsn += save.batch.saves;
+                dones.push((save.done, lsn));
+            }
+        }
+        for (done, lsn) in dones {
             done(Ok(lsn));
         }
     }

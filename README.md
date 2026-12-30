@@ -4,7 +4,7 @@ scree is an embedded document database for Node and Bun with a Rust core. You ge
 
 ## Status
 
-The storage engine works (`crates/engine`): saving, reading and recovery, with a thin JavaScript layer on it (`packages/scree`). There is no compaction, secondary index, query or typed API yet, so it isn't ready to use. For now it reads the whole log when it opens. This is a fresh start based on **jsondb-high** ([sethunthunder111/jsondb-high](https://github.com/sethunthunder111/jsondb-high)). It was fast (about 90k ops/sec in memory) and had a good API, and its own `LIMITATIONS.md` named the problems scree is designed to fix.
+The storage engine works (`crates/engine`), and so do typed collections on top of it (`packages/scree`): saving, reading, searching, indexes and watching for changes. It isn't on npm yet, and there is no compaction, so the files only grow. It reads the whole log when it opens. This is a fresh start based on **jsondb-high** ([sethunthunder111/jsondb-high](https://github.com/sethunthunder111/jsondb-high)). It was fast (about 90k ops/sec in memory) and had a good API, and its own `LIMITATIONS.md` named the problems scree is designed to fix.
 
 ## Problems scree fixes
 
@@ -30,18 +30,37 @@ The storage engine works (`crates/engine`): saving, reading and recovery, with a
 - Optional AES-256-GCM encryption at rest
 - Export to plain JSON at any time
 
-## Usage (planned)
+## Usage
 
 ```ts
 import { scree, collection } from "scree";
+import { z } from "zod";
 
-const db = await scree("./data", {
-  users: collection(User, { unique: ["email"], index: ["age"] }), // User is a Zod schema
+const Player = z.object({
+  id: z.string(),
+  email: z.email(),
+  name: z.string(),
+  coins: z.number().int().default(0),
 });
 
-await db.users.insert({ name: "Alice", email: "alice@example.com", age: 30 });
-await db.users.find({ age: { $gte: 18 } }).sort("name").limit(20);
+const db = await scree("./data", {
+  players: collection(Player, { unique: ["email"], index: ["coins"] }),
+});
+const { players } = db;
+
+const will = await players.insert({ email: "will@example.com", name: "Will", coins: 100 });
+await players.get(will.id); // or players.get({ email: "will@example.com" })
+await players.update(will.id, { name: "W", coins: { $inc: 5 } });
+await players.find({ coins: { $gte: 50 } }).sort("-coins").limit(10);
+
+// Both or neither.
+await db.write((tx) => {
+  tx.players.update(will.id, { coins: { $inc: -20 } }, { if: { coins: { $gte: 20 } } });
+  tx.players.update(friend.id, { coins: { $inc: 20 } });
+});
 ```
+
+Any [Standard Schema](https://standardschema.dev) works in place of Zod, as long as it doesn't have to wait for something. A new field needs a fixed default, which old documents get when they are read. For a renamed field, give `collection` an `upgrade` function. Dates are saved as text, so use `z.coerce.date()`.
 
 ## Stack
 

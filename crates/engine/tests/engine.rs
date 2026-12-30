@@ -2,7 +2,11 @@ mod common;
 
 use std::{
     fs,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::channel,
+    },
     thread,
     time::Duration,
 };
@@ -174,4 +178,67 @@ fn a_missing_segment_is_an_error() {
         Engine::open(dir.path(), options),
         Err(Error::Corrupt { .. })
     ));
+}
+
+#[test]
+fn an_index_kept_by_the_caller_is_never_out_of_step() {
+    let dir = Dir::new();
+    let db = dir.open();
+    // The index says what the value is. Both change together or not at all.
+    let index = Arc::new(Mutex::new(0u64));
+    let stop = AtomicBool::new(false);
+    db.put("n", "0").unwrap();
+    thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let (n, at) =
+                        db.at_one_moment(|| (*index.lock().unwrap(), db.locate("n").unwrap()));
+                    thread::yield_now(); // Newer saves don't change what `at` points to.
+                    let value = db.read_at("n", at, <[u8]>::to_vec).unwrap();
+                    assert_eq!(value, n.to_string().as_bytes());
+                }
+            });
+        }
+        let (tx, rx) = channel();
+        for n in 1..=500u64 {
+            let (index, tx) = (index.clone(), tx.clone());
+            let mut b = WriteBatch::new();
+            b.put("n", n.to_string());
+            db.write_applied(
+                b,
+                move || *index.lock().unwrap() = n,
+                move |r| {
+                    r.unwrap();
+                    tx.send(()).unwrap();
+                },
+            );
+            if n % 5 == 0 {
+                (0..5).for_each(|_| rx.recv().unwrap());
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    let mut found = db.scan(b"n");
+    assert_eq!(found.len(), 1);
+    assert_eq!(Some(found.remove(0).1), db.locate("n"));
+    assert!(db.scan(b"nn").is_empty());
+}
+
+#[test]
+fn a_refused_batch_is_answered_in_its_turn() {
+    let dir = Dir::new();
+    let db = dir.open();
+    let (tx, rx) = channel();
+    for n in 0..30 {
+        let tx = tx.clone();
+        let mut b = WriteBatch::new();
+        if n % 3 != 1 {
+            b.put(format!("k{n}"), "x");
+        }
+        db.write_with(b, move |r| tx.send((n, r.is_ok())).unwrap());
+    }
+    let heard: Vec<_> = rx.iter().take(30).collect();
+    let expected: Vec<_> = (0..30).map(|n| (n, n % 3 != 1)).collect();
+    assert_eq!(heard, expected);
 }
